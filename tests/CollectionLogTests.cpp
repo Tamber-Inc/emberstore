@@ -73,16 +73,22 @@ std::string readFileText(const fs::path& file)
                         std::istreambuf_iterator<char> {}};
 }
 
-void appendRawText(const fs::path& file, const std::string& text)
+struct RawFileWrite
 {
-    auto output = std::ofstream {file, std::ios::binary | std::ios::app};
-    output << text;
+    fs::path file;
+    std::string text;
+};
+
+void appendRawText(const RawFileWrite& write)
+{
+    auto output = std::ofstream {write.file, std::ios::binary | std::ios::app};
+    output << write.text;
 }
 
-void writeRawText(const fs::path& file, const std::string& text)
+void writeRawText(const RawFileWrite& write)
 {
-    auto output = std::ofstream {file, std::ios::binary | std::ios::trunc};
-    output << text;
+    auto output = std::ofstream {write.file, std::ios::binary | std::ios::trunc};
+    output << write.text;
 }
 
 // Every newline-terminated line, and the unterminated rest as a last entry.
@@ -106,20 +112,21 @@ bool endsWithNewline(const std::string& text)
     return !text.empty() && text.back() == '\n';
 }
 
-// How many set or remove operations name each id, over every line after the
-// header.
+// How many set or remove records name each id, over every record line after
+// the header (skipping @ frame headers).
 std::map<std::string, int>
     countTimesEachIdIsWritten(const std::vector<std::string>& lines)
 {
     auto timesEachIdIsWritten = std::map<std::string, int> {};
     for (auto index = std::size_t {1}; index < lines.size(); ++index)
     {
-        const auto batch = Miro::Json::getParsedValue(lines[index]);
-        check(batch.isArray());
-        if (!batch.isArray())
+        if (lines[index].empty() || lines[index].front() == '@')
             continue;
-        for (const auto& operation: batch.asArray())
-            ++timesEachIdIsWritten[operation["id"].asString()];
+        const auto recordLine = lines[index] + "\n";
+        const auto record = detail::parseRecordLine({recordLine});
+        check(record.has_value());
+        if (record)
+            ++timesEachIdIsWritten[std::string {record->id}];
     }
     return timesEachIdIsWritten;
 }
@@ -134,9 +141,15 @@ std::uint64_t getSyncCount(const Collection<Profile>& users)
     return users.logActivity()->syncCount;
 }
 
-// The batch line for {"cy": Cy, "di": Di} and a removal of "ann".
-const auto batchOfThreeOperations = std::string {
-    R"([{"id":"ann","op":"remove"},{"id":"cy","op":"set","value":{"level":3,"name":"Cy"}},{"id":"di","op":"set","value":{"level":4,"name":"Di"}}])"};
+// The framed batch for removing "ann" and setting {"cy": Cy, "di": Di}.
+std::string makeBatchOfThreeOperations()
+{
+    auto payload = std::string {};
+    detail::appendRemoveRecord(payload, {"ann"});
+    detail::appendSetRecord(payload, {"cy", R"({"level":3,"name":"Cy"})"});
+    detail::appendSetRecord(payload, {"di", R"({"level":4,"name":"Di"})"});
+    return detail::wrapPayloadAsFrame({payload, 3});
+}
 } // namespace
 
 // --- Format ---------------------------------------------------------------
@@ -176,11 +189,17 @@ auto tLogFileSitsBesideTheJsonName = test(
     const auto text = readFileText(dir.logFile("users"));
     const auto lines = splitIntoLines(text);
     check(endsWithNewline(text));
-    check(lines.size() == 3);
-    check(lines[0] == R"({"format":"emberstore-log","generation":1,"version":1})");
-    check(lines[1]
-          == R"([{"id":"ann","op":"set","value":{"level":1,"name":"Ann"}}])");
-    check(lines[2] == R"([{"id":"ann","op":"remove"}])");
+    check(lines.size() == 5);
+    check(lines[0] == R"({"format":"emberstore-log","generation":1,"version":2})");
+    check(lines[1].starts_with('@') && lines[1].ends_with(":1"));
+    const auto firstLine = lines[2] + "\n";
+    const auto firstRecord = detail::parseRecordLine({firstLine});
+    check(firstRecord.has_value() && firstRecord->isSet && firstRecord->id == "ann");
+    check(lines[3].starts_with('@') && lines[3].ends_with(":1"));
+    const auto secondLine = lines[4] + "\n";
+    const auto secondRecord = detail::parseRecordLine({secondLine});
+    check(secondRecord.has_value() && !secondRecord->isSet
+          && secondRecord->id == "ann");
 };
 
 auto tWholeFileStaysTheDefault = test(
@@ -203,8 +222,8 @@ auto tTornLastLineIsIgnoredThenCut = test(
 {
     auto dir = TempDir {};
     check(openUsers(dir).set("ann", {"Ann", 1}));
-    const auto tornLine = std::string {R"([{"id":"bo","op":"set","val)"};
-    appendRawText(dir.logFile("users"), tornLine);
+    const auto tornLine = std::string {"@45:deadbeef:1\n+2:bo:12345678:{\"na"};
+    appendRawText({dir.logFile("users"), tornLine});
 
     auto users = openUsers(dir);
     check(users.size() == 1);
@@ -216,7 +235,7 @@ auto tTornLastLineIsIgnoredThenCut = test(
     const auto text = readFileText(dir.logFile("users"));
     check(endsWithNewline(text));
     check(text.find(tornLine) == std::string::npos);
-    check(splitIntoLines(text).size() == 3);
+    check(splitIntoLines(text).size() == 5);
     check(openUsers(dir).size() == 2);
 };
 
@@ -226,13 +245,13 @@ auto tUnparsableLastLineIsTorn = test(
 {
     auto dir = TempDir {};
     check(openUsers(dir).set("ann", {"Ann", 1}));
-    appendRawText(dir.logFile("users"), "[{\"id\":\"bo\",\n");
+    appendRawText({dir.logFile("users"), "@14:deadbeef:1\n+2:bo:000000\n"});
 
     auto users = openUsers(dir);
     check(users.size() == 1);
     check(!users.logActivity()->hasCorruptLine);
     check(users.set("cy", {"Cy", 3}));
-    check(splitIntoLines(readFileText(dir.logFile("users"))).size() == 3);
+    check(splitIntoLines(readFileText(dir.logFile("users"))).size() == 5);
 };
 
 auto tCorruptMiddleLineIsReported = test(
@@ -246,8 +265,11 @@ auto tCorruptMiddleLineIsReported = test(
         check(users.set("bo", {"Bo", 2}));
     }
     const auto lines = splitIntoLines(readFileText(dir.logFile("users")));
-    writeRawText(dir.logFile("users"),
-                 lines[0] + "\n" + lines[1] + "\nnot json\n" + lines[2] + "\n");
+    const auto header = lines[0] + "\n";
+    const auto firstFrame = lines[1] + "\n" + lines[2] + "\n";
+    const auto secondFrame = lines[3] + "\n" + lines[4] + "\n";
+    writeRawText(
+        {dir.logFile("users"), header + firstFrame + "not json\n" + secondFrame});
 
     auto users = openUsers(dir);
     check(users.contains("ann"));
@@ -257,8 +279,7 @@ auto tCorruptMiddleLineIsReported = test(
     check(!users.compact());
 
     // Repairing the file by hand clears it on the next read.
-    writeRawText(dir.logFile("users"),
-                 lines[0] + "\n" + lines[1] + "\n" + lines[2] + "\n");
+    writeRawText({dir.logFile("users"), header + firstFrame + secondFrame});
     check(users.contains("bo"));
     check(!users.logActivity()->hasCorruptLine);
     check(users.set("cy", {"Cy", 3}));
@@ -269,7 +290,7 @@ auto tUnknownHeaderIsReported =
 {
     auto dir = TempDir {};
     fs::create_directories(dir.root);
-    writeRawText(dir.logFile("users"), "{\"something\":\"else\"}\n[]\n");
+    writeRawText({dir.logFile("users"), "{\"something\":\"else\"}\n[]\n"});
 
     auto users = openUsers(dir);
     check(users.empty());
@@ -294,9 +315,11 @@ auto tCommitAppendsOneLine = test(
     users.set("di", {"Di", 4});
     check(db.commit());
 
-    const auto lines = splitIntoLines(readFileText(dir.logFile("users")));
-    check(lines.size() == 3);
-    check(lines[2] == batchOfThreeOperations);
+    const auto text = readFileText(dir.logFile("users"));
+    const auto lines = splitIntoLines(text);
+    check(lines.size() == 7);
+    const auto expectedBatch = makeBatchOfThreeOperations();
+    check(text.ends_with(expectedBatch));
 
     auto reopened = openUsers(dir);
     check(reopened.size() == 2);
@@ -309,9 +332,9 @@ auto tTornBatchAppliesNothing = test(
 {
     auto dir = TempDir {};
     check(openUsers(dir).set("ann", {"Ann", 1}));
-    const auto everythingButTheClosingBracket =
-        batchOfThreeOperations.substr(0, batchOfThreeOperations.size() - 1);
-    appendRawText(dir.logFile("users"), everythingButTheClosingBracket);
+    const auto batchFrame = makeBatchOfThreeOperations();
+    const auto splitPoint = batchFrame.size() - 2;
+    appendRawText({dir.logFile("users"), batchFrame.substr(0, splitPoint)});
 
     auto users = openUsers(dir);
     check(users.size() == 1);
@@ -319,7 +342,7 @@ auto tTornBatchAppliesNothing = test(
     check(!users.contains("cy"));
     check(!users.contains("di"));
 
-    appendRawText(dir.logFile("users"), "]\n");
+    appendRawText({dir.logFile("users"), batchFrame.substr(splitPoint)});
     check(users.size() == 2); // completed by hand, the batch applies whole
     check(!users.contains("ann"));
 };
@@ -407,7 +430,7 @@ auto tCompactionKeepsContentsAndShrinks =
 
     check(users.logActivity()->generation == generationBefore + 1);
     check(fs::file_size(dir.logFile("users")) < sizeBefore);
-    check(splitIntoLines(readFileText(dir.logFile("users"))).size() == 2);
+    check(splitIntoLines(readFileText(dir.logFile("users"))).size() == 4);
     check(users.ids() == idsBefore);
 
     check(other.ids() == idsBefore);
@@ -553,7 +576,7 @@ auto tRealProcessesShareOneLog = test(
     const auto text = readFileText(dir.logFile(testing::sharedLogCollectionName));
     const auto lines = splitIntoLines(text);
     check(endsWithNewline(text));
-    check(lines.size() == 1 + expectedDocumentCount);
+    check(lines.size() == 1 + 2 * expectedDocumentCount);
 
     const auto timesEachIdIsWritten = countTimesEachIdIsWritten(lines);
     check(timesEachIdIsWritten.size() == expectedDocumentCount);

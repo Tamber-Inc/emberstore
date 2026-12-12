@@ -4,16 +4,19 @@
 #include "CollectionLog.h"
 #include "Document.h"
 #include "FileWatcher.h"
+#include "IndexedField.h"
 #include "Query.h"
 
-#include <eacp/Core/Threads/ThreadUtils.h>
-
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -24,27 +27,23 @@ namespace emberstore
 //   WholeFile — one JSON object under the id keys, rewritten atomically on
 //     every write (see Document). Each write costs the whole collection.
 //
-//   AppendOnlyLog — JSON lines, one per committed write (see CollectionLog.h).
-//     A write appends one line, and another process catches up by reading only
-//     the new lines. The file is rewritten only by a compaction.
+//   AppendOnlyLog — framed, CRC32-checksummed log (<name>.log) paired with an
+//     on-disk block index (<name>.idx). Lookups read O(1) blocks without
+//     holding all documents in RAM, and compaction streams live records.
 enum class Storage
 {
     WholeFile,
     AppendOnlyLog,
 };
 
-// A collection of Miro-reflected documents keyed by a string id, in the shape
-// of a Firestore collection: the id lives outside the document, so the stored
-// type carries no key of its own. Persisted as one JSON object under the id
-// keys, written atomically (see Document), or as an append-only log (see
-// Storage); message-thread only.
+// A thread-safe collection of Miro-reflected documents keyed by a string id, in
+// the shape of a Firestore collection: the id lives outside the document, so the
+// stored type carries no key of its own.
 //
 //   auto users = db.collection<Profile>("users");
 //   users.doc("alice").set({"Alice", 1});
 //   auto alice = users.doc("alice").get();   // std::optional<Profile>
 //   users.doc("alice").remove();
-//
-// Suited to modest collections — every document is held in memory.
 template <typename T>
 class Collection
 {
@@ -81,8 +80,11 @@ public:
     // AppendOnlyLog when a Database picks it.
     explicit Collection(eacp::FilePath path,
                         Durability durabilityToUse = Durability::Durable,
-                        Storage storage = Storage::WholeFile)
-        : backend(makeBackend(std::move(path), durabilityToUse, storage))
+                        Storage storage = Storage::WholeFile,
+                        std::vector<IndexedField<T>> indexedFields = {})
+        : stateMutex(std::make_unique<std::recursive_mutex>())
+        , backend(makeBackend(
+              std::move(path), durabilityToUse, storage, std::move(indexedFields)))
         , durability(durabilityToUse)
     {
     }
@@ -91,16 +93,91 @@ public:
 
     std::optional<T> get(const std::string& id)
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         const auto change = stagedChanges.find(id);
         if (change != stagedChanges.end())
             return change->second;
+        return backend->get(id);
+    }
 
-        const auto& all = backend->peekDocuments();
-        const auto it = all.find(id);
-        if (it == all.end())
-            return std::nullopt;
-        return it->second;
+    std::map<std::string, T> getMany(std::span<const std::string> ids)
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        if (stagedChanges.empty())
+            return backend->getMany(ids);
+
+        auto results = std::map<std::string, T> {};
+        auto unstaged = collectUnstagedIdsAndStagedHits(ids, results);
+        if (!unstaged.empty())
+        {
+            for (auto& [id, value]: backend->getMany(unstaged))
+                results.insert_or_assign(id, std::move(value));
+        }
+        return results;
+    }
+
+    std::vector<std::string> findKeysByField(std::string_view fieldName,
+                                             std::string_view fieldValue)
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        const auto& field = backend->getIndexedField(fieldName);
+        auto keys = backend->findKeysByField(fieldName, fieldValue);
+        if (stagedChanges.empty())
+            return keys;
+
+        keys.erase(std::remove_if(keys.begin(),
+                                  keys.end(),
+                                  [this](const std::string& id)
+                                  { return stagedChanges.contains(id); }),
+                   keys.end());
+        for (const auto& [id, change]: stagedChanges)
+        {
+            if (!change)
+                continue;
+            const auto extracted = field.extractValue(*change);
+            if (extracted && *extracted == fieldValue)
+                keys.push_back(id);
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    std::vector<std::pair<std::string, T>>
+        findEntriesByField(std::string_view fieldName, std::string_view fieldValue)
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        const auto& field = backend->getIndexedField(fieldName);
+        auto entries = backend->findEntriesByField(fieldName, fieldValue);
+        if (stagedChanges.empty())
+            return entries;
+
+        entries.erase(
+            std::remove_if(entries.begin(),
+                           entries.end(),
+                           [this](const auto& entry)
+                           { return stagedChanges.contains(entry.first); }),
+            entries.end());
+        for (const auto& [id, change]: stagedChanges)
+        {
+            if (!change)
+                continue;
+            const auto extracted = field.extractValue(*change);
+            if (extracted && *extracted == fieldValue)
+                entries.emplace_back(id, *change);
+        }
+        std::sort(entries.begin(),
+                  entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        return entries;
+    }
+
+    // Visits every visible live (id, document) holding at most one T in memory
+    // at a time on AppendOnlyLog, merging stagedChanges cleanly over disk.
+    template <typename Visitor>
+    void forEachDocument(Visitor&& visit)
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        visitEachVisibleDocument(std::forward<Visitor>(visit));
     }
 
     // Stores `value` under `id`, replacing any document already there. In a
@@ -124,43 +201,56 @@ public:
         return writeChange(id, std::nullopt, durabilityOfThisWrite);
     }
 
-    // Syncs every write made so far to disk now. True at once for WholeFile,
-    // whose writes are synced as they happen.
+    // Syncs every write made so far to disk now and checkpoints the sidecar
+    // index on AppendOnlyLog. True at once for WholeFile.
     bool flush()
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         return backend->flush();
     }
 
-    // Rewrites an append-only log as one line holding every document, which
-    // also happens by itself once enough of the log is overwritten history.
-    // True at once for WholeFile, which holds no history.
+    // Streams live documents into a fresh log generation and sidecar index.
+    // Releases the collection lock during Phase 1 streaming so concurrent
+    // readers and writers stay responsive. True at once for WholeFile.
     bool compact()
     {
-        eacp::Threads::assertMainThread();
-        return backend->compact();
+        auto lock = std::unique_lock {*stateMutex};
+        return backend->compact(lock);
     }
 
     // What the append-only log has done; nullopt for WholeFile.
     std::optional<LogActivity> logActivity() const
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         return backend->getLogActivity();
+    }
+
+    // Sidecar block index path for AppendOnlyLog; nullopt for WholeFile.
+    std::optional<eacp::FilePath> indexFilePath() const
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        return backend->indexFilePath();
     }
 
     // Calls onExternalChange on the message thread whenever another process,
     // or another instance in this one, changes the file. An append-only log
-    // reads only the new lines first; this instance's own writes call nothing.
+    // reads only the new frames first; this instance's own writes call nothing.
     void watchForExternalChanges(std::function<void()> onExternalChange)
     {
-        eacp::Threads::assertMainThread();
-        auto& storage = *backend;
-        storage.refreshFromDisk();
+        const auto guard = std::lock_guard {*stateMutex};
+        auto* const mutex = stateMutex.get();
+        auto* const storage = backend.get();
+        storage->refreshFromDisk();
         watcher = std::make_unique<FileWatcher>(
-            storage.filePath(),
-            [&storage, onChange = std::move(onExternalChange)]
+            storage->filePath(),
+            [mutex, storage, onChange = std::move(onExternalChange)]
             {
-                if (storage.refreshFromDisk())
+                auto hasChanged = false;
+                {
+                    const auto callbackGuard = std::lock_guard {*mutex};
+                    hasChanged = storage->refreshFromDisk();
+                }
+                if (hasChanged)
                     onChange();
             });
     }
@@ -169,40 +259,57 @@ public:
 
     bool contains(const std::string& id)
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         const auto change = stagedChanges.find(id);
         if (change != stagedChanges.end())
             return change->second.has_value();
-        const auto& all = backend->peekDocuments();
-        return all.find(id) != all.end();
+        return backend->contains(id);
     }
 
     std::vector<std::string> ids()
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         auto out = std::vector<std::string> {};
         visitEachVisibleDocument([&](const std::string& id, const T&)
                                  { out.push_back(id); });
+        if (!backend->isOrderedByKey())
+            std::sort(out.begin(), out.end());
         return out;
     }
 
     std::vector<T> values()
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         auto out = std::vector<T> {};
         visitEachVisibleDocument([&](const std::string&, const T& value)
                                  { out.push_back(value); });
         return out;
     }
 
+    std::vector<std::pair<std::string, T>> entries()
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        auto out = std::vector<std::pair<std::string, T>> {};
+        visitEachVisibleDocument([&](const std::string& id, const T& value)
+                                 { out.emplace_back(id, value); });
+        if (!backend->isOrderedByKey())
+        {
+            std::sort(out.begin(),
+                      out.end(),
+                      [](const auto& a, const auto& b)
+                      { return a.first < b.first; });
+        }
+        return out;
+    }
+
     // A query over every document — chain where / orderBy / limit, then get().
     Query<T> query() { return Query<T> {values()}; }
 
-    // query().where(predicate), but filtered straight off the stored documents
-    // so only the matches are copied rather than the whole collection.
+    // query().where(predicate), filtered straight off streamed documents so
+    // only the matches are kept in memory.
     Query<T> where(const std::function<bool(const T&)>& predicate)
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         auto matches = std::vector<T> {};
         visitEachVisibleDocument(
             [&](const std::string&, const T& value)
@@ -215,20 +322,22 @@ public:
 
     std::size_t size()
     {
-        eacp::Threads::assertMainThread();
-        if (stagedChanges.empty())
-            return backend->peekDocuments().size();
-
-        auto count = std::size_t {0};
-        visitEachVisibleDocument([&](const std::string&, const T&) { ++count; });
-        return count;
+        const auto guard = std::lock_guard {*stateMutex};
+        auto count = static_cast<std::int64_t>(backend->getDocumentCount());
+        for (const auto& [id, change]: stagedChanges)
+        {
+            const auto existed = backend->contains(id);
+            if (change && !existed)
+                ++count;
+            else if (!change && existed)
+                --count;
+        }
+        return count > 0 ? static_cast<std::size_t>(count) : std::size_t {0};
     }
 
     bool empty()
     {
-        eacp::Threads::assertMainThread();
-        if (stagedChanges.empty())
-            return backend->peekDocuments().empty();
+        const auto guard = std::lock_guard {*stateMutex};
         return size() == 0;
     }
 
@@ -243,29 +352,37 @@ private:
 
     bool commitStagedChanges()
     {
+        auto lock = std::unique_lock {*stateMutex};
         if (stagedChanges.empty())
             return true;
 
-        const auto committed = backend->applyChanges(stagedChanges, durability);
+        const auto committed =
+            backend->applyChanges(stagedChanges, durability, lock);
         if (committed)
             stagedChanges.clear();
         return committed;
     }
 
     static std::unique_ptr<detail::CollectionBackend<T>>
-        makeBackend(eacp::FilePath path, Durability durabilityToUse, Storage storage)
+        makeBackend(eacp::FilePath path,
+                    Durability durabilityToUse,
+                    Storage storage,
+                    std::vector<IndexedField<T>> indexedFields)
     {
         if (storage == Storage::AppendOnlyLog)
-            return std::make_unique<detail::CollectionLog<T>>(std::move(path));
-        return std::make_unique<detail::WholeFileBackend<T>>(std::move(path),
-                                                             durabilityToUse);
+        {
+            return std::make_unique<detail::CollectionLog<T>>(
+                std::move(path), std::move(indexedFields));
+        }
+        return std::make_unique<detail::WholeFileBackend<T>>(
+            std::move(path), durabilityToUse, std::move(indexedFields));
     }
 
     bool writeChange(const std::string& id,
                      std::optional<T> change,
                      Durability durabilityOfThisWrite)
     {
-        eacp::Threads::assertMainThread();
+        auto lock = std::unique_lock {*stateMutex};
         if (writeMode == detail::WriteMode::StageUntilCommit)
         {
             stagedChanges.insert_or_assign(id, std::move(change));
@@ -273,31 +390,66 @@ private:
         }
         auto changes = StagedChanges {};
         changes.emplace(id, std::move(change));
-        return backend->applyChanges(changes, durabilityOfThisWrite);
+        return backend->applyChanges(changes, durabilityOfThisWrite, lock);
     }
 
-    void discardStagedChanges() { stagedChanges.clear(); }
-    bool hasStagedChanges() const { return !stagedChanges.empty(); }
+    void discardStagedChanges()
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        stagedChanges.clear();
+    }
+
+    bool hasStagedChanges() const
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        return !stagedChanges.empty();
+    }
+
     void stageWritesUntilCommit()
     {
+        const auto guard = std::lock_guard {*stateMutex};
         writeMode = detail::WriteMode::StageUntilCommit;
     }
 
-    // Walks the stored and staged maps together in id order, so the result is
-    // sorted by id without copying the stored map.
     template <typename Visitor>
     void visitEachVisibleDocument(Visitor&& visit)
     {
-        auto change = stagedChanges.cbegin();
-        for (const auto& [id, value]: backend->peekDocuments())
+        if (stagedChanges.empty())
         {
-            change = visitStagedChangesBefore(id, change, visit);
-            if (change != stagedChanges.cend() && change->first == id)
-                visitStagedChange(*change++, visit);
-            else
-                visit(id, value);
+            backend->forEachDocument([&](const std::string& id, const T& value)
+                                     { visit(id, value); });
+            return;
         }
 
+        if (backend->isOrderedByKey())
+        {
+            visitOrderedMergedDocuments(std::forward<Visitor>(visit));
+            return;
+        }
+
+        backend->forEachDocument(
+            [&](const std::string& id, const T& value)
+            {
+                if (!stagedChanges.contains(id))
+                    visit(id, value);
+            });
+        for (const auto& change: stagedChanges)
+            visitStagedChange(change, visit);
+    }
+
+    template <typename Visitor>
+    void visitOrderedMergedDocuments(Visitor&& visit)
+    {
+        auto change = stagedChanges.cbegin();
+        backend->forEachDocument(
+            [&](const std::string& id, const T& value)
+            {
+                change = visitStagedChangesBefore(id, change, visit);
+                if (change != stagedChanges.cend() && change->first == id)
+                    visitStagedChange(*change++, visit);
+                else
+                    visit(id, value);
+            });
         for (; change != stagedChanges.cend(); ++change)
             visitStagedChange(*change, visit);
     }
@@ -319,6 +471,24 @@ private:
             visit(change.first, *change.second);
     }
 
+    std::vector<std::string>
+        collectUnstagedIdsAndStagedHits(std::span<const std::string> ids,
+                                        std::map<std::string, T>& outResults) const
+    {
+        auto unstaged = std::vector<std::string> {};
+        unstaged.reserve(ids.size());
+        for (const auto& id: ids)
+        {
+            const auto change = stagedChanges.find(id);
+            if (change == stagedChanges.end())
+                unstaged.push_back(id);
+            else if (change->second)
+                outResults.insert_or_assign(id, *change->second);
+        }
+        return unstaged;
+    }
+
+    mutable std::unique_ptr<std::recursive_mutex> stateMutex;
     std::unique_ptr<detail::CollectionBackend<T>> backend;
     Durability durability;
     StagedChanges stagedChanges;

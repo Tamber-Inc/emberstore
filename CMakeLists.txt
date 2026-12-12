@@ -49,7 +49,15 @@ endif ()
 
 add_library(emberstore STATIC
         emberstore/AtomicFile.cpp
-        emberstore/LogFile.cpp)
+        emberstore/IndexedLogCompaction.cpp
+        emberstore/IndexedLogStore.cpp
+        emberstore/LogChecksum.cpp
+        emberstore/LogFile.cpp
+        emberstore/LogFormat.cpp
+        emberstore/LogIndex.cpp
+        emberstore/LogIndexMerge.cpp
+        emberstore/LogIndexWriter.cpp
+        emberstore/PeriodicSync.cpp)
 
 # The file-watching backend is per-platform — FSEvents, ReadDirectoryChangesW,
 # inotify — and a platform without one fails the build rather than silently

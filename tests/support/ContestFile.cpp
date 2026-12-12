@@ -23,44 +23,53 @@ namespace
 {
 std::string selfExecutable;
 
-eacp::Vector<std::string> contestArguments(const std::string& path,
-                                           const std::string& mode,
-                                           const std::string& arg)
-{
-    auto arguments = eacp::Vector<std::string> {};
-    arguments.add("--contest-file");
-    arguments.add(path);
-    arguments.add(mode);
-    if (!arg.empty())
-        arguments.add(arg);
-    return arguments;
-}
+constexpr auto exitCodeOk = 0;
+constexpr auto exitCodeLockBusy = 2;
+constexpr auto exitCodeOperationFailed = 3;
+constexpr auto exitCodeTimedOut = 4;
+constexpr auto exitCodeCannotOpenLog = 5;
+constexpr auto exitCodeUnknownMode = 64;
 
-int commitCountThroughTransactionalDatabase(const std::string& root,
-                                            const std::string& key)
-{
-    auto database = TransactionalDatabase {root};
-    database.collection<int>("counts").set(key, 1);
-    if (!database.commit())
-        return 3;
-    std::puts("committed");
-    return 0;
-}
+constexpr auto defaultLockHoldDurationMs = 1000;
+constexpr auto announcementWaitTimeout = std::chrono::seconds {5};
+constexpr auto announcementPollInterval = std::chrono::milliseconds {5};
 
 // Generous: four writers append a few hundred lines in well under a second.
 constexpr auto logReaderDeadline = eacp::Time::MS {60000};
 
-// The pauses spread the paced writers' appends over many compactions.
+// Pauses spread writes over many compactions by the other process.
 constexpr auto pauseBetweenCompactions = std::chrono::milliseconds {40};
+constexpr auto pauseBetweenIndexedCompactions = std::chrono::milliseconds {15};
 constexpr auto pauseBetweenPacedWrites = std::chrono::milliseconds {20};
 
 // On Windows, Defender scans each freshly compacted file when a process first
-// opens it, which can keep the lock held past another process's 250 ms
-// timeout. A write or compaction that times out changed nothing, so the paced
-// contenders try it again.
+// opens it, which can hold the lock past another process's wait timeout.
 constexpr auto attemptsPerContendedOperation = 20;
 
-// How one log-write contender writes.
+struct ContestInvocation
+{
+    std::string path;
+    std::string mode;
+    std::string arg;
+};
+
+struct AnnouncementText
+{
+    const char* line = nullptr;
+};
+
+struct AnnouncementWait
+{
+    std::unique_ptr<eacp::Processes::Process> child;
+    std::string_view expectedText;
+};
+
+struct SharedLogSpec
+{
+    std::string root;
+    Durability durability = Durability::Atomic;
+};
+
 struct LogWriterPlan
 {
     Durability durability = Durability::Atomic;
@@ -79,52 +88,92 @@ constexpr auto pacedPeriodicSyncWriterPlan =
                    pacedLogWriterSetCount,
                    attemptsPerContendedOperation};
 
-Collection<int> openSharedLog(const std::string& root,
-                              Durability durability = Durability::Atomic)
+eacp::Vector<std::string> buildContestArguments(const ContestInvocation& invocation)
 {
-    return Database {root, durability, Storage::AppendOnlyLog}.collection<int>(
-        sharedLogCollectionName);
+    auto arguments = eacp::Vector<std::string> {};
+    arguments.add("--contest-file");
+    arguments.add(invocation.path);
+    arguments.add(invocation.mode);
+    if (!invocation.arg.empty())
+        arguments.add(invocation.arg);
+    return arguments;
 }
 
-void announce(const char* announcement)
+std::unique_ptr<eacp::Processes::Process>
+    launchInvocation(const ContestInvocation& invocation)
 {
-    std::puts(announcement);
+    return std::make_unique<eacp::Processes::Process>(
+        selfExecutable, buildContestArguments(invocation));
+}
+
+void announceLine(const AnnouncementText& announcement)
+{
+    std::puts(announcement.line);
     std::fflush(stdout);
 }
 
-int setLogDocumentsAsWriter(const std::string& root,
-                            const std::string& name,
+Collection<int> openSharedLog(const SharedLogSpec& spec)
+{
+    return Database {spec.root, spec.durability, Storage::AppendOnlyLog}
+        .collection<int>(sharedLogCollectionName);
+}
+
+Collection<IndexedContestItem>
+    openIndexedContestCollection(const ContestInvocation& invocation)
+{
+    return Database {invocation.path, Durability::Atomic, Storage::AppendOnlyLog}
+        .collection<IndexedContestItem>(indexedContestCollectionName,
+                                        makeIndexedContestFields());
+}
+
+long long computeValueSum(Collection<int>& shared)
+{
+    auto valueSum = 0LL;
+    for (const auto value: shared.values())
+        valueSum += value;
+    return valueSum;
+}
+
+int commitCountThroughTransactionalDatabase(const ContestInvocation& invocation)
+{
+    auto database = TransactionalDatabase {invocation.path};
+    database.collection<int>("counts").set(invocation.arg, 1);
+    if (!database.commit())
+        return exitCodeOperationFailed;
+    std::puts("committed");
+    return exitCodeOk;
+}
+
+int setLogDocumentsAsWriter(const ContestInvocation& invocation,
                             const LogWriterPlan& plan)
 {
-    auto shared = openSharedLog(root, plan.durability);
+    auto shared = openSharedLog({invocation.path, plan.durability});
     for (auto index = 0; index < plan.setCount; ++index)
     {
-        const auto id = name + "-" + std::to_string(index);
+        const auto id = invocation.arg + "-" + std::to_string(index);
         auto isSet = false;
         for (auto attempt = 0; attempt < plan.attemptsPerWrite && !isSet; ++attempt)
             isSet = shared.set(id, index);
         if (!isSet)
-            return 3;
+            return exitCodeOperationFailed;
         std::this_thread::sleep_for(plan.pauseBetweenWrites);
     }
     std::puts("written");
-    return 0;
+    return exitCodeOk;
 }
 
-int readLogUntilItHolds(const std::string& root, std::size_t documentCount)
+int readLogUntilItHolds(const ContestInvocation& invocation)
 {
-    auto shared = openSharedLog(root);
+    const auto documentCount = std::stoul(invocation.arg);
+    auto shared = openSharedLog({invocation.path});
     auto externalChangeCount = 0;
     shared.watchForExternalChanges([&] { ++externalChangeCount; });
-    std::puts("ready");
-    std::fflush(stdout);
+    announceLine({"ready"});
 
     const auto isComplete = eacp::Threads::runEventLoopUntil(
         [&] { return shared.size() >= documentCount; }, logReaderDeadline);
 
-    auto valueSum = 0LL;
-    for (const auto value: shared.values())
-        valueSum += value;
+    const auto valueSum = computeValueSum(shared);
     const auto activity = *shared.logActivity();
     std::printf("documents=%zu valueSum=%lld fullReads=%llu appliedLines=%llu "
                 "corrupt=%d externalChanges=%d\n",
@@ -134,22 +183,23 @@ int readLogUntilItHolds(const std::string& root, std::size_t documentCount)
                 static_cast<unsigned long long>(activity.appliedLineCount),
                 activity.hasCorruptLine ? 1 : 0,
                 externalChangeCount);
-    return isComplete ? 0 : 4;
+    return isComplete ? exitCodeOk : exitCodeTimedOut;
 }
 
-int compactLogRepeatedly(const std::string& root, int compactionCount)
+int compactLogRepeatedly(const ContestInvocation& invocation)
 {
-    auto shared = openSharedLog(root);
+    const auto compactionCount = std::stoi(invocation.arg);
+    auto shared = openSharedLog({invocation.path});
     for (auto index = 0; index < compactionCount; ++index)
     {
         if (!shared.compact())
         {
             std::printf("compaction %d failed\n", index + 1);
-            return 3;
+            return exitCodeOperationFailed;
         }
     }
-    announce("compacted");
-    return 0;
+    announceLine({"compacted"});
+    return exitCodeOk;
 }
 
 bool compactWithRetries(Collection<int>& shared)
@@ -162,11 +212,20 @@ bool compactWithRetries(Collection<int>& shared)
     return false;
 }
 
-// Compacts until the log holds documentCount documents, so the compactions
-// overlap whatever the writer processes append meanwhile.
-int compactLogUntilItHolds(const std::string& root, std::size_t documentCount)
+bool compactIndexedWithRetries(Collection<IndexedContestItem>& collection)
 {
-    auto shared = openSharedLog(root);
+    for (auto attempt = 0; attempt < attemptsPerContendedOperation; ++attempt)
+    {
+        if (collection.compact())
+            return true;
+    }
+    return false;
+}
+
+int compactLogUntilItHolds(const ContestInvocation& invocation)
+{
+    const auto documentCount = std::stoul(invocation.arg);
+    auto shared = openSharedLog({invocation.path});
     const auto deadline = std::chrono::steady_clock::now()
                           + std::chrono::milliseconds {logReaderDeadline.count};
     auto compactionCount = 0;
@@ -175,104 +234,178 @@ int compactLogUntilItHolds(const std::string& root, std::size_t documentCount)
         if (!compactWithRetries(shared))
         {
             std::printf("compaction %d failed\n", compactionCount + 1);
-            return 3;
+            return exitCodeOperationFailed;
         }
         ++compactionCount;
         if (compactionCount == 1)
-            announce("ready");
+            announceLine({"ready"});
         std::this_thread::sleep_for(pauseBetweenCompactions);
     } while (shared.size() < documentCount
              && std::chrono::steady_clock::now() < deadline);
 
     std::printf("compactions=%d documents=%zu\n", compactionCount, shared.size());
-    return shared.size() >= documentCount ? 0 : 4;
+    return shared.size() >= documentCount ? exitCodeOk : exitCodeTimedOut;
 }
 
-// Keeps a read handle on the log for the whole run, as a reader caught in the
-// middle of a read has, and catches up in a loop until compactions elsewhere
-// have raised the generation to finalGeneration.
-int readLogWhileHoldingItOpen(const std::string& root, std::int64_t finalGeneration)
+int compactIndexedLogUntilItHolds(const ContestInvocation& invocation)
 {
-    auto shared = openSharedLog(root);
+    const auto documentCount = std::stoul(invocation.arg);
+    auto collection = openIndexedContestCollection(invocation);
+    const auto deadline = std::chrono::steady_clock::now()
+                          + std::chrono::milliseconds {logReaderDeadline.count};
+    auto compactionCount = 0;
+    do
+    {
+        if (!compactIndexedWithRetries(collection))
+        {
+            std::printf("indexed compaction %d failed\n", compactionCount + 1);
+            return exitCodeOperationFailed;
+        }
+        ++compactionCount;
+        if (compactionCount == 1)
+            announceLine({"ready"});
+        std::this_thread::sleep_for(pauseBetweenIndexedCompactions);
+    } while (collection.size() < documentCount
+             && std::chrono::steady_clock::now() < deadline);
+
+    const auto activity = *collection.logActivity();
+    std::printf("compactions=%d documents=%zu corrupt=%d\n",
+                compactionCount,
+                collection.size(),
+                activity.hasCorruptLine ? 1 : 0);
+    if (collection.size() < documentCount || activity.hasCorruptLine)
+        return exitCodeTimedOut;
+    return exitCodeOk;
+}
+
+int readLogWhileHoldingItOpen(const ContestInvocation& invocation)
+{
+    const auto finalGeneration = std::stoll(invocation.arg);
+    auto shared = openSharedLog({invocation.path});
     const auto heldOpen = detail::LogFileReader {shared.filePath()};
     if (!heldOpen.isOpen())
-        return 5;
-    announce("ready");
+        return exitCodeCannotOpenLog;
+    announceLine({"ready"});
 
     const auto hasReachedFinalGeneration = [&]
     {
-        // size() catches up with the file before it answers.
         shared.size();
         return shared.logActivity()->generation >= finalGeneration;
     };
     const auto isComplete = eacp::Threads::runEventLoopUntil(
         hasReachedFinalGeneration, logReaderDeadline);
 
-    auto valueSum = 0LL;
-    for (const auto value: shared.values())
-        valueSum += value;
+    const auto valueSum = computeValueSum(shared);
     const auto activity = *shared.logActivity();
     std::printf("documents=%zu valueSum=%lld generation=%lld corrupt=%d\n",
                 shared.size(),
                 valueSum,
                 static_cast<long long>(activity.generation),
                 activity.hasCorruptLine ? 1 : 0);
-    return isComplete ? 0 : 4;
+    return isComplete ? exitCodeOk : exitCodeTimedOut;
 }
 
-// The modes that write the append-only log; nullopt for any other mode.
-std::optional<int> runLogWriterContender(const std::string& mode,
-                                         const std::string& path,
-                                         const std::string& arg)
+std::optional<int> runLogWriterContender(const ContestInvocation& invocation)
 {
-    if (mode == "log-write")
-        return setLogDocumentsAsWriter(path, arg, LogWriterPlan {});
-    if (mode == "log-write-paced")
-        return setLogDocumentsAsWriter(path, arg, pacedWriterPlan);
-    if (mode == "log-write-paced-periodic-sync")
-        return setLogDocumentsAsWriter(path, arg, pacedPeriodicSyncWriterPlan);
-    if (mode == "log-compact")
-        return compactLogRepeatedly(path, std::stoi(arg));
-    if (mode == "log-compact-until")
-        return compactLogUntilItHolds(path, std::stoul(arg));
+    if (invocation.mode == "log-write")
+        return setLogDocumentsAsWriter(invocation, LogWriterPlan {});
+    if (invocation.mode == "log-write-paced")
+        return setLogDocumentsAsWriter(invocation, pacedWriterPlan);
+    if (invocation.mode == "log-write-paced-periodic-sync")
+        return setLogDocumentsAsWriter(invocation, pacedPeriodicSyncWriterPlan);
+    if (invocation.mode == "log-compact")
+        return compactLogRepeatedly(invocation);
+    if (invocation.mode == "log-compact-until")
+        return compactLogUntilItHolds(invocation);
+    if (invocation.mode == "indexed-log-compact-until")
+        return compactIndexedLogUntilItHolds(invocation);
     return std::nullopt;
 }
 
-// The modes that go through a database rather than the lock alone; nullopt for
-// any other mode.
-std::optional<int> runDatabaseContender(const std::string& mode,
-                                        const std::string& path,
-                                        const std::string& arg)
+std::optional<int> runDatabaseContender(const ContestInvocation& invocation)
 {
-    if (mode == "commit")
-        return commitCountThroughTransactionalDatabase(path, arg);
-    if (mode == "log-hold-read")
-        return readLogWhileHoldingItOpen(path, std::stoll(arg));
-    if (mode == "log-read")
-        return readLogUntilItHolds(path, std::stoul(arg));
-    return runLogWriterContender(mode, path, arg);
+    if (invocation.mode == "commit")
+        return commitCountThroughTransactionalDatabase(invocation);
+    if (invocation.mode == "log-hold-read")
+        return readLogWhileHoldingItOpen(invocation);
+    if (invocation.mode == "log-read")
+        return readLogUntilItHolds(invocation);
+    return runLogWriterContender(invocation);
 }
 
-std::unique_ptr<eacp::Processes::Process>
-    waitForAnnouncement(std::unique_ptr<eacp::Processes::Process> child,
-                        std::string_view announcement)
+int writeFileIgnoringLock(const ContestInvocation& invocation)
 {
-    if (!child->launched())
+    auto out = std::ofstream {invocation.path, std::ios::binary | std::ios::trunc};
+    out << invocation.arg;
+    out.flush();
+    std::puts("wrote");
+    return exitCodeOk;
+}
+
+int runLockModeWhileHolding(const ContestInvocation& invocation)
+{
+    if (invocation.mode == "try")
+        return exitCodeOk;
+    if (invocation.mode == "crash")
+        std::abort();
+    if (invocation.mode == "hold")
+    {
+        const auto holdForMs = invocation.arg.empty() ? defaultLockHoldDurationMs
+                                                      : std::stoi(invocation.arg);
+        std::this_thread::sleep_for(std::chrono::milliseconds {holdForMs});
+        return exitCodeOk;
+    }
+    return exitCodeUnknownMode;
+}
+
+int runLockContender(const ContestInvocation& invocation)
+{
+    auto lock = eacp::IPC::Lock {invocation.path};
+    auto guard = eacp::IPC::ScopedLock {lock};
+    if (!guard.isLocked())
+    {
+        announceLine({"busy"});
+        return exitCodeLockBusy;
+    }
+
+    announceLine({"locked"});
+    return runLockModeWhileHolding(invocation);
+}
+
+int dispatchContestInvocation(const ContestInvocation& invocation)
+{
+    if (invocation.mode == "write")
+        return writeFileIgnoringLock(invocation);
+    if (const auto exitCode = runDatabaseContender(invocation))
+        return *exitCode;
+    return runLockContender(invocation);
+}
+
+std::unique_ptr<eacp::Processes::Process> waitForAnnouncement(AnnouncementWait& wait)
+{
+    if (!wait.child->launched())
         return nullptr;
 
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds {5};
+    const auto deadline = std::chrono::steady_clock::now() + announcementWaitTimeout;
     while (std::chrono::steady_clock::now() < deadline)
     {
-        if (child->output().find(announcement) != std::string::npos)
-            return child;
-        if (!child->isRunning())
-            return nullptr; // died before announcing
-        std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        if (wait.child->output().find(wait.expectedText) != std::string::npos)
+            return std::move(wait.child);
+        if (!wait.child->isRunning())
+            return nullptr;
+        std::this_thread::sleep_for(announcementPollInterval);
     }
     return nullptr;
 }
 } // namespace
+
+std::vector<IndexedField<IndexedContestItem>> makeIndexedContestFields()
+{
+    return {
+        indexedField("filePath", &IndexedContestItem::filePath),
+        indexedField("encoderHash", &IndexedContestItem::encoderHash),
+    };
+}
 
 void rememberSelfExecutable(const char* argv0)
 {
@@ -283,103 +416,80 @@ void rememberSelfExecutable(const char* argv0)
 
 int runIfContestInvocation(int argc, char** argv)
 {
-    if (argc < 4 || std::string {argv[1]} != "--contest-file")
+    constexpr auto minimumContestArgumentCount = 4;
+    if (argc < minimumContestArgumentCount
+        || std::string_view {argv[1]} != "--contest-file")
+    {
         return -1;
-
-    const auto path = std::string {argv[2]};
-    const auto mode = std::string {argv[3]};
-    const auto arg = argc > 4 ? std::string {argv[4]} : std::string {};
-
-    // Ignores the lock entirely — what a text editor does.
-    if (mode == "write")
-    {
-        auto out = std::ofstream {path, std::ios::binary | std::ios::trunc};
-        out << arg;
-        out.flush();
-        std::puts("wrote");
-        return 0;
     }
 
-    if (const auto exitCode = runDatabaseContender(mode, path, arg))
-        return *exitCode;
-
-    // path is the lock *name* the Document locks under (its file path); eacp
-    // maps it to a lock file of its own, so contending here is real contention.
-    auto lock = eacp::IPC::Lock {path};
-    auto guard = eacp::IPC::ScopedLock {lock};
-    if (!guard.isLocked())
-    {
-        std::puts("busy");
-        std::fflush(stdout);
-        return 2;
-    }
-
-    // Announced before doing anything else, so the parent can wait for a known
-    // state instead of guessing when we got the lock.
-    std::puts("locked");
-    std::fflush(stdout);
-
-    if (mode == "try")
-        return 0; // released on exit
-
-    if (mode == "crash")
-        std::abort(); // die holding it; only the OS can clean this up
-
-    if (mode == "hold")
-    {
-        const auto holdForMs = arg.empty() ? 1000 : std::stoi(arg);
-        std::this_thread::sleep_for(std::chrono::milliseconds {holdForMs});
-        return 0;
-    }
-
-    return 64; // unknown mode
+    auto invocation = ContestInvocation {argv[2], argv[3], {}};
+    if (argc > minimumContestArgumentCount)
+        invocation.arg = argv[4];
+    return dispatchContestInvocation(invocation);
 }
 
 std::string runContender(const std::string& mode,
                          const std::string& path,
                          const std::string& arg)
 {
+    const auto invocation = ContestInvocation {path, mode, arg};
     const auto result =
-        eacp::Processes::run(selfExecutable, contestArguments(path, mode, arg));
+        eacp::Processes::run(selfExecutable, buildContestArguments(invocation));
     return result.output;
 }
 
 std::unique_ptr<eacp::Processes::Process> startLockHolder(const std::string& path,
                                                           int holdForMs)
 {
-    // Wait for the child to say it has the lock.
-    return waitForAnnouncement(
-        launchContender("hold", path, std::to_string(holdForMs)), "locked");
+    auto wait = AnnouncementWait {
+        launchInvocation({path, "hold", std::to_string(holdForMs)}), "locked"};
+    return waitForAnnouncement(wait);
 }
 
 std::unique_ptr<eacp::Processes::Process> launchContender(const std::string& mode,
                                                           const std::string& path,
                                                           const std::string& arg)
 {
-    return std::make_unique<eacp::Processes::Process>(
-        selfExecutable, contestArguments(path, mode, arg));
+    return launchInvocation({path, mode, arg});
 }
 
 std::unique_ptr<eacp::Processes::Process> startLogReader(const std::string& root,
                                                          std::size_t documentCount)
 {
-    return waitForAnnouncement(
-        launchContender("log-read", root, std::to_string(documentCount)), "ready");
+    auto wait = AnnouncementWait {
+        launchInvocation({root, "log-read", std::to_string(documentCount)}),
+        "ready"};
+    return waitForAnnouncement(wait);
 }
+
 std::unique_ptr<eacp::Processes::Process>
     startLogReaderHoldingItOpen(const std::string& root,
                                 std::int64_t finalGeneration)
 {
-    return waitForAnnouncement(
-        launchContender("log-hold-read", root, std::to_string(finalGeneration)),
-        "ready");
+    auto wait = AnnouncementWait {
+        launchInvocation({root, "log-hold-read", std::to_string(finalGeneration)}),
+        "ready"};
+    return waitForAnnouncement(wait);
 }
 
 std::unique_ptr<eacp::Processes::Process>
     startLogCompactor(const std::string& root, std::size_t documentCount)
 {
-    return waitForAnnouncement(
-        launchContender("log-compact-until", root, std::to_string(documentCount)),
-        "ready");
+    auto wait = AnnouncementWait {
+        launchInvocation({root, "log-compact-until", std::to_string(documentCount)}),
+        "ready"};
+    return waitForAnnouncement(wait);
+}
+
+std::unique_ptr<eacp::Processes::Process>
+    startIndexedLogCompactor(const IndexedCompactorTarget& target)
+{
+    auto wait =
+        AnnouncementWait {launchInvocation({target.root,
+                                            "indexed-log-compact-until",
+                                            std::to_string(target.documentCount)}),
+                          "ready"};
+    return waitForAnnouncement(wait);
 }
 } // namespace emberstore::testing

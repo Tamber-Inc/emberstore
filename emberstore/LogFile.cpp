@@ -1,18 +1,13 @@
 #include "LogFile.h"
-#include "LogFileIO.h"
 
-#include <Miro/Reflect.h>
 #include <eacp/Core/Utils/StdPath.h>
 
 #include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <system_error>
-#include <thread>
+#include <vector>
 
 namespace emberstore::detail
 {
@@ -20,238 +15,115 @@ namespace
 {
 namespace fs = std::filesystem;
 
-constexpr auto logFormatName = std::string_view {"emberstore-log"};
-constexpr auto logFormatVersion = 1;
-
-// A header line is about 60 bytes; a first line longer than this is not one.
-constexpr auto longestHeaderLineByteCount = std::uint64_t {256};
-
-constexpr auto lineEnd = '\n';
-constexpr auto headerLineNumber = std::uint64_t {1};
-
-struct LogHeader
+struct TailCopySpec
 {
-    std::string format;
-    int version = 0;
-    std::int64_t generation = 0;
-
-    MIRO_REFLECT(format, version, generation)
+    const LogFileReader* sourceReader = nullptr;
+    eacp::FilePath destinationPath;
+    std::uint64_t startOffset = 0;
+    std::uint64_t byteCount = 0;
 };
-
-std::string makeHeaderLine(std::int64_t generation)
-{
-    const auto header =
-        LogHeader {std::string {logFormatName}, logFormatVersion, generation};
-    return Miro::toJSONString(header) + lineEnd;
-}
-
-std::optional<Miro::JSON> parseJson(std::string_view text)
-{
-    try
-    {
-        return Miro::Json::parse(text);
-    }
-    catch (const Miro::Json::Error&)
-    {
-        return std::nullopt;
-    }
-}
-
-bool hasStringAt(const Miro::Json::Object& object, std::string_view key)
-{
-    const auto* const found = Miro::Json::find(object, key);
-    return found != nullptr && found->isString();
-}
-
-bool hasIntegerAt(const Miro::Json::Object& object, std::string_view key)
-{
-    const auto* const found = Miro::Json::find(object, key);
-    return found != nullptr && found->isInteger();
-}
-
-bool hasHeaderFields(const Miro::JSON& json)
-{
-    if (!json.isObject())
-        return false;
-
-    const auto& object = json.asObject();
-    if (!hasStringAt(object, "format"))
-        return false;
-    if (!hasIntegerAt(object, "version"))
-        return false;
-    return hasIntegerAt(object, "generation");
-}
-
-std::optional<LogHeader> parseHeaderLine(std::string_view line)
-{
-    const auto json = parseJson(line);
-    if (!json || !hasHeaderFields(*json))
-        return std::nullopt;
-
-    auto header = Miro::createFromJSON<LogHeader>(*json);
-    if (header.format != logFormatName || header.version != logFormatVersion)
-        return std::nullopt;
-    return header;
-}
-
-// The log's first line as read: a header, the torn start of one, or a line
-// that cannot be one, with the reason.
-struct HeaderLine
-{
-    bool isTorn = false;
-    std::string_view corruption;
-    LogHeader header;
-    std::uint64_t byteCountWithNewline = 0;
-};
-
-HeaderLine readHeaderLine(const LogFileReader& reader, std::uint64_t fileSize)
-{
-    const auto bytes =
-        reader.readBytes(0, std::min(fileSize, longestHeaderLineByteCount));
-    const auto headerEnd = bytes.find(lineEnd);
-    auto line = HeaderLine {};
-    if (headerEnd == std::string::npos)
-    {
-        if (fileSize >= longestHeaderLineByteCount)
-            line.corruption = "the first line is too long to be a header";
-        else
-            line.isTorn = true;
-        return line;
-    }
-
-    const auto header =
-        parseHeaderLine(std::string_view {bytes}.substr(0, headerEnd));
-    if (!header)
-    {
-        line.corruption =
-            "the first line is not an emberstore-log header of a version this "
-            "build reads";
-        return line;
-    }
-    line.header = *header;
-    line.byteCountWithNewline = headerEnd + 1;
-    return line;
-}
-
-bool isWellFormedOperation(const Miro::JSON& operation)
-{
-    if (!operation.isObject())
-        return false;
-
-    const auto& object = operation.asObject();
-    if (!hasStringAt(object, "op") || !hasStringAt(object, "id"))
-        return false;
-
-    const auto& kind = Miro::Json::find(object, "op")->asString();
-    if (kind == "remove")
-        return true;
-    return kind == "set" && Miro::Json::find(object, "value") != nullptr;
-}
 
 bool createParentDirectory(const eacp::FilePath& path)
 {
-    const auto directory = eacp::toStdPath(path).parent_path();
+    const auto directory = path.parentDirectory();
     if (directory.empty())
         return true;
 
     auto error = std::error_code {};
-    fs::create_directories(directory, error);
-    if (error)
-    {
-        std::fprintf(stderr,
-                     "emberstore: cannot create %s: %s\n",
-                     directory.string().c_str(),
-                     error.message().c_str());
-        return false;
-    }
-    return true;
+    fs::create_directories(eacp::toStdPath(directory), error);
+    if (!error)
+        return true;
+
+    std::fprintf(stderr,
+                 "emberstore: cannot create %s: %s\n",
+                 directory.str().c_str(),
+                 error.message().c_str());
+    return false;
 }
 
-bool writeWholeFile(const fs::path& target, std::string_view bytes)
+void removeFileQuietly(const eacp::FilePath& path)
 {
-    auto output = std::ofstream {target, std::ios::binary | std::ios::trunc};
-    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    output.flush();
+    auto ignored = std::error_code {};
+    fs::remove(eacp::toStdPath(path), ignored);
+}
+
+bool copyChunkToStream(const LogFileReader& sourceReader,
+                       std::uint64_t offset,
+                       std::span<std::byte> slice,
+                       std::ofstream& output)
+{
+    if (sourceReader.readInto({offset, slice}) != slice.size())
+        return false;
+    output.write(reinterpret_cast<const char*>(slice.data()),
+                 static_cast<std::streamsize>(slice.size()));
     return static_cast<bool>(output);
 }
-} // namespace
 
-// Syncs the log on a thread of its own, at most once per periodicSyncInterval,
-// so a DurableWithinInterval write never waits for the disk and the last write
-// still reaches it when no write follows.
-class LogFile::PeriodicSync
+bool appendRawTailToTempLog(const TailCopySpec& spec)
 {
-public:
-    explicit PeriodicSync(LogFile& ownerToUse)
-        : owner(ownerToUse)
-        , worker([this] { runUntilStopped(); })
-    {
-    }
+    if (spec.byteCount == 0)
+        return true;
+    if (spec.sourceReader == nullptr || !spec.sourceReader->isOpen())
+        return false;
 
-    ~PeriodicSync()
+    auto output = std::ofstream {eacp::toStdPath(spec.destinationPath),
+                                 std::ios::binary | std::ios::app};
+    if (!output.is_open())
+        return false;
+
+    auto buffer = std::vector<std::byte>(streamChunkBytes);
+    auto copied = std::uint64_t {0};
+    while (copied < spec.byteCount)
     {
+        const auto chunk = static_cast<std::size_t>(
+            std::min<std::uint64_t>(spec.byteCount - copied, buffer.size()));
+        const auto slice = std::span<std::byte> {buffer.data(), chunk};
+        if (!copyChunkToStream(
+                *spec.sourceReader, spec.startOffset + copied, slice, output))
         {
-            const auto guard = std::lock_guard {mutex};
-            isStopping = true;
+            return false;
         }
-        wake.notify_one();
-        worker.join();
+        copied += chunk;
     }
 
-    PeriodicSync(const PeriodicSync&) = delete;
-    PeriodicSync& operator=(const PeriodicSync&) = delete;
+    output.flush();
+    const auto streamOk = static_cast<bool>(output);
+    output.close();
+    return streamOk && syncFileToDisk(spec.destinationPath);
+}
 
-    void requestSync()
+bool replaceIndexAndLog(const CompactedCommitRequest& request,
+                        const eacp::FilePath& logPath)
+{
+    const auto indexErr = replaceFile(request.tempIndexPath, request.finalIndexPath);
+    if (indexErr)
     {
-        {
-            const auto guard = std::lock_guard {mutex};
-            isSyncRequested = true;
-        }
-        wake.notify_one();
+        std::fprintf(stderr,
+                     "emberstore: cannot replace %s: %s\n",
+                     request.finalIndexPath.str().c_str(),
+                     indexErr.message().c_str());
+        removeFileQuietly(request.tempIndexPath);
+        removeFileQuietly(request.tempLogPath);
+        return false;
     }
 
-    void cancelRequest()
+    const auto logErr = replaceFile(request.tempLogPath, logPath);
+    if (logErr)
     {
-        const auto guard = std::lock_guard {mutex};
-        isSyncRequested = false;
+        std::fprintf(stderr,
+                     "emberstore: cannot replace %s: %s\n",
+                     logPath.str().c_str(),
+                     logErr.message().c_str());
+        removeFileQuietly(request.tempLogPath);
+        return false;
     }
 
-private:
-    void runUntilStopped()
-    {
-        const auto interval = std::chrono::milliseconds {periodicSyncInterval.count};
-        auto guard = std::unique_lock {mutex};
-        for (;;)
-        {
-            wake.wait(guard, [this] { return isSyncRequested || isStopping; });
-            if (isStopping)
-                break;
-
-            wake.wait_for(guard, interval, [this] { return isStopping; });
-            if (isStopping)
-                break;
-            syncIfRequested(guard);
-        }
-        syncIfRequested(guard);
-    }
-
-    void syncIfRequested(std::unique_lock<std::mutex>& guard)
-    {
-        if (!isSyncRequested)
-            return;
-        isSyncRequested = false;
-        guard.unlock();
-        owner.syncNow();
-        guard.lock();
-    }
-
-    LogFile& owner;
-    std::mutex mutex;
-    std::condition_variable wake;
-    bool isSyncRequested = false;
-    bool isStopping = false;
-    std::thread worker;
-};
+    const auto directory = logPath.parentDirectory();
+    if (!directory.empty())
+        syncDirectoryToDisk(directory);
+    return true;
+}
+} // namespace
 
 LogFile::LogFile(eacp::FilePath pathToUse)
     : path(std::move(pathToUse))
@@ -260,6 +132,11 @@ LogFile::LogFile(eacp::FilePath pathToUse)
 }
 
 LogFile::~LogFile() = default;
+
+std::int64_t LogFile::getNextCompactionGeneration() const
+{
+    return std::max(generation, highestGenerationSeen) + 1;
+}
 
 bool LogFile::createLockIfNeeded()
 {
@@ -280,97 +157,150 @@ bool LogFile::createLockIfNeeded()
     }
 }
 
-std::optional<UnappliedLines> LogFile::readUnappliedLines()
+void LogFile::reopenActiveReader()
 {
-    const auto stamp = stampFile(path);
-    if (hasReadOnce && stamp == stampAtLastRead)
-        return std::nullopt;
-    stampAtLastRead = stamp;
-    const auto isFirstRead = !hasReadOnce;
-    hasReadOnce = true;
-
-    const auto reader = LogFileReader {path};
-    if (!reader.isOpen())
-        return forgetEverythingRead(isFirstRead);
-
-    const auto size = reader.getSize();
-    const auto headerLine = readHeaderLine(reader, size);
-    if (headerLine.isTorn)
-        return forgetEverythingRead(isFirstRead);
-    if (!headerLine.corruption.empty())
+    auto opened = std::make_shared<LogFileReader>(path);
+    if (!opened->isOpen())
     {
-        reportCorruptLineNumber(headerLineNumber, headerLine.corruption);
-        return std::nullopt;
+        activeReader.reset();
+        activeReaderFileId = 0;
+        return;
     }
+    activeReaderFileId = opened->getFileIdentity();
+    activeReader = std::move(opened);
+}
 
-    const auto isFullRead =
-        mustReadFromStart(isFirstRead, headerLine.header.generation, size);
-    if (isFullRead)
-        startFullRead(headerLine.header.generation, headerLine.byteCountWithNewline);
-    else if (size == appliedByteCount)
-        return std::nullopt;
+void LogFile::refreshActiveReader(const FileStamp& stamp)
+{
+    const auto needsReopen =
+        !activeReader || !activeReader->isOpen() || stamp.fileId == 0
+        || stamp.fileId != activeReaderFileId || stamp.size < appliedByteCount;
+    if (needsReopen)
+        reopenActiveReader();
+}
 
-    return UnappliedLines {
-        isFullRead, reader.readBytes(appliedByteCount, size - appliedByteCount)};
+CatchUpInspection LogFile::resetToEmptyState(bool isFirstRead)
+{
+    const auto hadNothing = !isFirstRead && appliedByteCount == 0 && !isCorrupt;
+    activeReader.reset();
+    activeReaderFileId = 0;
+    appliedByteCount = 0;
+    lastFrameOffset = 0;
+    lastFrameCrc32 = 0;
+    generation = 0;
+    isCorrupt = false;
+
+    auto result = CatchUpInspection {};
+    result.kind = hadNothing ? CatchUpKind::Unchanged : CatchUpKind::Cleared;
+    return result;
 }
 
 bool LogFile::mustReadFromStart(bool isFirstRead,
-                                std::int64_t generationInFile,
+                                const LogHeader& headerInFile,
                                 std::uint64_t fileSize) const
 {
     if (isFirstRead || isCorrupt)
         return true;
-    return generationInFile != generation || fileSize < appliedByteCount;
+    return headerInFile.generation != generation || fileSize < appliedByteCount;
 }
 
-void LogFile::startFullRead(std::int64_t generationInFile,
-                            std::uint64_t headerByteCount)
+void LogFile::startFullRead(const HeaderLineResult& headerLine)
 {
-    generation = generationInFile;
+    generation = headerLine.header.generation;
     highestGenerationSeen = std::max(highestGenerationSeen, generation);
-    appliedByteCount = headerByteCount;
-    appliedLineNumber = headerLineNumber;
+    appliedByteCount = headerLine.byteCountWithNewline;
+    lastFrameOffset = 0;
+    lastFrameCrc32 = 0;
     isCorrupt = false;
     ++fullReadCount;
 }
 
-// The file is absent, or holds only the torn start of its header: nothing in
-// it is committed.
-std::optional<UnappliedLines> LogFile::forgetEverythingRead(bool isFirstRead)
+CatchUpInspection
+    LogFile::buildInspectionForHeader(bool isFirstRead,
+                                      const FileStamp& stamp,
+                                      std::uint64_t fileSize,
+                                      const HeaderLineResult& headerLine)
 {
-    const auto hadNothing = !isFirstRead && appliedByteCount == 0;
-    appliedByteCount = 0;
-    appliedLineNumber = 0;
-    generation = 0;
-    isCorrupt = false;
-    if (hadNothing)
-        return std::nullopt;
-    return UnappliedLines {true, {}};
+    auto inspection = CatchUpInspection {};
+    inspection.reader = activeReader;
+    inspection.stamp = stamp;
+    inspection.fileSize = fileSize;
+    inspection.headerByteCount = headerLine.byteCountWithNewline;
+    inspection.generation = headerLine.header.generation;
+
+    if (mustReadFromStart(isFirstRead, headerLine.header, fileSize))
+    {
+        startFullRead(headerLine);
+        inspection.kind = CatchUpKind::FullReload;
+        inspection.resumeOffset = headerLine.byteCountWithNewline;
+        return inspection;
+    }
+
+    if (fileSize == appliedByteCount)
+        return {};
+
+    inspection.kind = CatchUpKind::Incremental;
+    inspection.resumeOffset = appliedByteCount;
+    return inspection;
 }
 
-void LogFile::markLineApplied(std::uint64_t byteCountWithNewline)
+CatchUpInspection LogFile::inspectForCatchUp()
 {
-    appliedByteCount += byteCountWithNewline;
-    ++appliedLineNumber;
+    const auto stamp = stampFile(path);
+    if (hasReadOnce && stamp == stampAtLastRead)
+        return {};
+    stampAtLastRead = stamp;
+    const auto isFirstRead = !hasReadOnce;
+    hasReadOnce = true;
+
+    if (!stamp.exists)
+        return resetToEmptyState(isFirstRead);
+
+    refreshActiveReader(stamp);
+    if (!activeReader || !activeReader->isOpen())
+        return resetToEmptyState(isFirstRead);
+
+    const auto fileSize = activeReader->getSize();
+    const auto headerLine = readLogHeaderLine(*activeReader, {0, fileSize});
+    if (headerLine.isTorn)
+        return resetToEmptyState(isFirstRead);
+    if (!headerLine.corruption.empty())
+    {
+        reportCorruptFrame({headerLine.corruption});
+        auto corrupt = CatchUpInspection {};
+        corrupt.kind = CatchUpKind::Corrupt;
+        corrupt.corruptionReason = headerLine.corruption;
+        return corrupt;
+    }
+    return buildInspectionForHeader(isFirstRead, stamp, fileSize, headerLine);
+}
+
+void LogFile::markFrameApplied(const AppliedFrameRecord& record)
+{
+    appliedByteCount = record.frameOffset + record.frameByteCount;
+    lastFrameOffset = record.frameOffset;
+    lastFrameCrc32 = record.frameCrc32;
     ++appliedLineCount;
 }
 
-void LogFile::reportCorruptLine(std::string_view reason)
+void LogFile::adoptRebuiltState(const RebuiltLogState& state)
 {
-    reportCorruptLineNumber(appliedLineNumber + 1, reason);
+    appliedByteCount = state.validEndOffset;
+    appliedLineCount += state.appliedFrameCount;
+    lastFrameOffset = state.lastFrameOffset;
+    lastFrameCrc32 = state.lastFrameCrc32;
 }
 
-void LogFile::reportCorruptLineNumber(std::uint64_t lineNumber,
-                                      std::string_view reason)
+void LogFile::reportCorruptFrame(const ByteText& reason)
 {
     isCorrupt = true;
     std::fprintf(stderr,
-                 "emberstore: line %llu of %s is corrupt (%.*s). The lines after "
+                 "emberstore: log %s is corrupt at byte %llu (%.*s). Frames after "
                  "it are not read, and writes are refused until it is repaired.\n",
-                 static_cast<unsigned long long>(lineNumber),
                  path.str().c_str(),
-                 static_cast<int>(reason.size()),
-                 reason.data());
+                 static_cast<unsigned long long>(appliedByteCount),
+                 static_cast<int>(reason.text.size()),
+                 reason.text.data());
 }
 
 bool LogFile::prepareForAppend()
@@ -378,7 +308,7 @@ bool LogFile::prepareForAppend()
     if (isCorrupt)
     {
         std::fprintf(stderr,
-                     "emberstore: not writing to %s, which has a corrupt line\n",
+                     "emberstore: not writing to %s, which has a corrupt frame\n",
                      path.str().c_str());
         return false;
     }
@@ -387,137 +317,178 @@ bool LogFile::prepareForAppend()
     if (!stamp.exists || stamp.size <= appliedByteCount)
         return true;
 
+    appender.closeFile();
     auto error = std::error_code {};
     fs::resize_file(eacp::toStdPath(path), appliedByteCount, error);
     if (error)
     {
         std::fprintf(stderr,
-                     "emberstore: cannot cut the torn last line off %s: %s\n",
+                     "emberstore: cannot cut the torn tail off %s: %s\n",
                      path.str().c_str(),
                      error.message().c_str());
         return false;
     }
+    stampAtLastRead = stampFile(path);
     return true;
 }
 
-bool LogFile::appendLine(std::string_view line)
+AppendFrameResult LogFile::appendFrame(const FramePayloadSlice& slice)
 {
+    auto result = AppendFrameResult {};
+    const auto frameCrc = computeCrc32Text({slice.payload});
+    const auto headerLine =
+        makeFrameHeaderLine({slice.payload.size(), frameCrc, slice.recordCount, 0});
+
     auto bytes = std::string {};
     const auto isNewFile = appliedByteCount == 0;
     const auto newGeneration = highestGenerationSeen + 1;
+    auto logHeaderByteCount = std::size_t {0};
     if (isNewFile)
     {
         if (!createParentDirectory(path))
-            return false;
-        bytes = makeHeaderLine(newGeneration);
+            return result;
+        bytes = makeLogHeaderLineForGeneration(newGeneration);
+        logHeaderByteCount = bytes.size();
     }
-    const auto headerByteCount = bytes.size();
-    bytes += line;
 
+    bytes.append(headerLine);
+    bytes.append(slice.payload);
     if (!appender.appendBytes(bytes, appliedByteCount))
     {
         std::fprintf(
             stderr, "emberstore: failed appending to %s\n", path.str().c_str());
-        return false;
+        return result;
     }
 
     if (isNewFile)
     {
         generation = newGeneration;
         highestGenerationSeen = newGeneration;
-        appliedByteCount = headerByteCount;
-        appliedLineNumber = headerLineNumber;
+        appliedByteCount = logHeaderByteCount;
+        needsParentDirectorySync.store(true, std::memory_order_relaxed);
     }
-    markLineApplied(line.size());
+
+    const auto frameOffset = appliedByteCount;
+    const auto frameBytes = headerLine.size() + slice.payload.size();
+    markFrameApplied({frameOffset, frameBytes, frameCrc});
     stampAtLastRead = stampFile(path);
     hasReadOnce = true;
-    return true;
+    refreshActiveReader(stampAtLastRead);
+
+    result.succeeded = true;
+    result.isNewFile = isNewFile;
+    result.frameOffset = frameOffset;
+    result.payloadOffset = frameOffset + headerLine.size();
+    return result;
 }
 
-bool LogFile::replaceWithCompactedFile(std::string_view documentsLine)
+CompactedCommitResult
+    LogFile::commitCompactedFiles(const CompactedCommitRequest& request)
 {
-    const auto nextGeneration = std::max(generation, highestGenerationSeen) + 1;
-    const auto bytes = makeHeaderLine(nextGeneration) + std::string {documentsLine};
-
-    const auto target = eacp::toStdPath(path);
-    const auto temp = fs::path {target}.concat(".tmp");
-    const auto tempPath = eacp::FilePath {temp.string()};
-    auto ignored = std::error_code {};
-
+    auto result = CompactedCommitResult {};
     if (!createParentDirectory(path))
-        return false;
+        return result;
 
-    if (!writeWholeFile(temp, bytes) || !syncFileToDisk(tempPath))
+    const auto tailBytes = appliedByteCount > request.snapshotOffset
+                               ? appliedByteCount - request.snapshotOffset
+                               : 0;
+    if (tailBytes > 0)
     {
-        std::fprintf(
-            stderr, "emberstore: failed writing %s\n", temp.string().c_str());
-        fs::remove(temp, ignored);
-        return false;
+        const auto tailSpec = TailCopySpec {activeReader.get(),
+                                            request.tempLogPath,
+                                            request.snapshotOffset,
+                                            tailBytes};
+        if (!appendRawTailToTempLog(tailSpec))
+        {
+            removeFileQuietly(request.tempIndexPath);
+            removeFileQuietly(request.tempLogPath);
+            return result;
+        }
     }
 
     appender.closeFile();
-    const auto error = replaceFile(tempPath, path);
-    if (error)
+    activeReader.reset();
+    activeReaderFileId = 0;
+
+    if (!replaceIndexAndLog(request, path))
     {
-        std::fprintf(stderr,
-                     "emberstore: cannot replace %s: %s\n",
-                     target.string().c_str(),
-                     error.message().c_str());
-        fs::remove(temp, ignored);
-        return false;
+        reopenActiveReader();
+        return result;
     }
 
-    const auto directory = target.parent_path();
-    if (!directory.empty())
-        syncDirectoryToDisk(eacp::FilePath {directory.string()});
     ++syncCount;
+    needsParentDirectorySync.store(false, std::memory_order_relaxed);
     if (periodicSync)
         periodicSync->cancelRequest();
 
-    generation = nextGeneration;
-    highestGenerationSeen = nextGeneration;
-    appliedByteCount = bytes.size();
-    appliedLineNumber = headerLineNumber;
-    if (!documentsLine.empty())
-        ++appliedLineNumber;
+    generation = request.nextGeneration;
+    highestGenerationSeen = std::max(highestGenerationSeen, request.nextGeneration);
+    appliedByteCount = request.compactedLogBytes;
+    lastFrameOffset = request.lastFrameOffset;
+    lastFrameCrc32 = request.lastFrameCrc32;
+    isCorrupt = false;
     stampAtLastRead = stampFile(path);
     hasReadOnce = true;
-    return true;
+    reopenActiveReader();
+
+    result.succeeded = true;
+    result.finalLogBytes = request.compactedLogBytes + tailBytes;
+    result.appendedTailBytes = tailBytes;
+    return result;
 }
 
-void LogFile::syncAfterWrite(Durability durability)
+bool LogFile::syncAfterWrite(Durability durability)
 {
     if (durability == Durability::Durable)
-    {
-        syncNow();
-        return;
-    }
+        return syncNow(false);
 
     if (durability == Durability::DurableWithinInterval)
     {
         if (!periodicSync)
-            periodicSync = std::make_unique<PeriodicSync>(*this);
+        {
+            periodicSync = std::make_unique<PeriodicSyncWorker>(
+                periodicSyncInterval, [this] { syncNow(true); });
+        }
         periodicSync->requestSync();
     }
+    return true;
 }
 
 bool LogFile::flush()
 {
     if (periodicSync)
         periodicSync->cancelRequest();
-    return syncNow();
+    return syncNow(false);
 }
 
-// Called from the message thread and from the periodic sync thread; it only
-// reads the path, which never changes, and counts with an atomic.
-bool LogFile::syncNow()
+bool LogFile::syncParentDirectoryIfNeeded()
+{
+    if (!needsParentDirectorySync.exchange(false, std::memory_order_relaxed))
+        return true;
+    const auto directory = path.parentDirectory();
+    if (directory.empty())
+        return true;
+    return syncDirectoryToDisk(directory);
+}
+
+bool LogFile::syncNow(bool ignoreMissingFile)
 {
     if (!stampFile(path).exists)
         return true;
 
-    if (!syncFileToDisk(path))
+    const auto status = syncFileToDiskWithStatus(path);
+    if (status == DiskSyncStatus::FileNotFound && ignoreMissingFile)
+        return true;
+    if (status != DiskSyncStatus::Synced)
     {
         std::fprintf(stderr, "emberstore: failed syncing %s\n", path.str().c_str());
+        return false;
+    }
+    if (!syncParentDirectoryIfNeeded())
+    {
+        std::fprintf(stderr,
+                     "emberstore: failed syncing parent directory of %s\n",
+                     path.str().c_str());
         return false;
     }
     ++syncCount;
@@ -533,19 +504,5 @@ LogActivity LogFile::getActivity() const
     activity.generation = generation;
     activity.hasCorruptLine = isCorrupt;
     return activity;
-}
-
-std::optional<Miro::JSON> parseBatchLine(std::string_view line)
-{
-    auto json = parseJson(line);
-    if (!json || !json->isArray())
-        return std::nullopt;
-
-    const auto& operations = json->asArray();
-    const auto isEveryOperationWellFormed =
-        std::all_of(operations.begin(), operations.end(), isWellFormedOperation);
-    if (!isEveryOperationWellFormed)
-        return std::nullopt;
-    return json;
 }
 } // namespace emberstore::detail

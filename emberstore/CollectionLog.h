@@ -1,13 +1,16 @@
 #pragma once
 
 #include "CollectionBackend.h"
-#include "LogFile.h"
+#include "IndexedLogStore.h"
 
 #include <Miro/Reflect.h>
 
 #include <algorithm>
-#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,229 +18,269 @@
 
 namespace emberstore::detail
 {
-// Compaction rewrites the log once its bytes pass this many times the bytes
-// of the live documents, and it is at least the minimum size.
-inline constexpr auto compactionFileToLiveByteRatio = std::uint64_t {2};
-inline constexpr auto minimumFileBytesBeforeCompaction = std::uint64_t {1} << 20;
-
-enum class LogOperationKind
-{
-    set,
-    remove,
-};
-
 template <typename T>
-struct LogOperation
+std::uint64_t computeSchemaHashForFields(const std::vector<IndexedField<T>>& fields)
 {
-    LogOperationKind op = LogOperationKind::set;
-    std::string id;
-    Miro::Omittable<T> value;
+    auto names = std::vector<std::string> {};
+    names.reserve(fields.size());
+    for (const auto& field: fields)
+        names.push_back(field.name);
+    return computeSchemaHash(names);
+}
 
-    MIRO_REFLECT(op, id, value)
-};
-
-// A collection kept as an append-only log of JSON lines (see LogFile), so a
-// write appends one line instead of rewriting every document. Another
-// process's instance catches up by reading only the lines added since its last
-// read, and reads the whole file again only after a compaction.
-//
-//   {"format":"emberstore-log","generation":1,"version":1}
-//   [{"id":"alice","op":"set","value":{"level":1,"name":"Alice"}}]
-//   [{"id":"bob","op":"remove"},{"id":"cy","op":"set","value":{...}}]
-//
-// A write takes the inter-process lock, applies what others appended, cuts
-// off a torn last line, appends its line with one write call and releases the
-// lock; then it syncs as its Durability asks.
+// Thin typed layer over IndexedLogStore. Handles Miro JSON serialization and
+// secondary field extraction while IndexedLogStore manages framing, block
+// indexing, bounded deltas, and two-phase streaming compaction.
 template <typename T>
 class CollectionLog final : public CollectionBackend<T>
 {
 public:
-    using Map = typename CollectionBackend<T>::Map;
     using Changes = typename CollectionBackend<T>::Changes;
+    using DocumentVisitor = typename CollectionBackend<T>::DocumentVisitor;
 
-    explicit CollectionLog(eacp::FilePath path)
-        : file(std::move(path))
+    explicit CollectionLog(eacp::FilePath path,
+                           std::vector<IndexedField<T>> indexedFieldsToUse = {})
+        : indexedFields(validateAndAdoptFields(std::move(indexedFieldsToUse)))
+        , store(std::move(path), buildSchema())
     {
     }
 
-    const Map& peekDocuments() override
+    std::optional<T> get(const std::string& id) override
     {
-        catchUpWithFile();
-        return documents;
+        const auto json = store.readRecordJson({id});
+        if (!json)
+            return std::nullopt;
+        return decodeOrReportCorrupt({*json});
     }
 
-    bool applyChanges(const Changes& changes, Durability durability) override
+    bool contains(const std::string& id) override { return store.containsKey({id}); }
+
+    std::size_t getDocumentCount() override { return store.getLiveDocumentCount(); }
+
+    std::map<std::string, T> getMany(std::span<const std::string> ids) override
     {
-        auto isCompacted = false;
-        const auto isWritten = file.whileHoldingLock(
-            [&]
+        auto results = std::map<std::string, T> {};
+        store.readManyRecords(ids,
+                              [&](const RecordCallbackView& record)
+                              {
+                                  auto decoded =
+                                      decodeOrReportCorrupt({record.json});
+                                  if (!decoded)
+                                      return false;
+                                  results.insert_or_assign(std::string {record.id},
+                                                           std::move(*decoded));
+                                  return true;
+                              });
+        return results;
+    }
+
+    std::vector<std::string> findKeysByField(std::string_view fieldName,
+                                             std::string_view fieldValue) override
+    {
+        const auto fieldIndex = findIndexedFieldPosition(indexedFields, fieldName);
+        auto keys = std::vector<std::string> {};
+        visitMatchingFieldEntries({fieldIndex, fieldValue},
+                                  [&](std::string id, T&&)
+                                  { keys.push_back(std::move(id)); });
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    std::vector<std::pair<std::string, T>>
+        findEntriesByField(std::string_view fieldName,
+                           std::string_view fieldValue) override
+    {
+        const auto fieldIndex = findIndexedFieldPosition(indexedFields, fieldName);
+        auto entries = std::vector<std::pair<std::string, T>> {};
+        visitMatchingFieldEntries(
+            {fieldIndex, fieldValue},
+            [&](std::string id, T&& value)
+            { entries.emplace_back(std::move(id), std::move(value)); });
+        std::sort(entries.begin(),
+                  entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        return entries;
+    }
+
+    const IndexedField<T>& getIndexedField(std::string_view fieldName) const override
+    {
+        const auto fieldIndex = findIndexedFieldPosition(indexedFields, fieldName);
+        return indexedFields[fieldIndex];
+    }
+
+    void forEachDocument(const DocumentVisitor& visit) override
+    {
+        store.forEachLiveRecord(
+            [&](const RecordCallbackView& record)
             {
-                catchUpWithFile();
-                if (!file.prepareForAppend()
-                    || !file.appendLine(makeBatchLine(changes)))
-                {
+                const auto decoded = decodeOrReportCorrupt({record.json});
+                if (!decoded)
                     return false;
-                }
-                applyToDocuments(changes);
-                isCompacted = compactIfDeadWeightPassedThreshold();
+                visit(std::string {record.id}, *decoded);
                 return true;
             });
-
-        if (isWritten && !isCompacted)
-            file.syncAfterWrite(durability);
-        return isWritten;
     }
 
-    bool refreshFromDisk() override { return catchUpWithFile(); }
+    bool isOrderedByKey() const override { return false; }
 
-    bool flush() override { return file.flush(); }
-
-    bool compact() override
+    bool
+        applyChanges(const Changes& changes,
+                     Durability durability,
+                     std::unique_lock<std::recursive_mutex>& collectionLock) override
     {
-        return file.whileHoldingLock(
-            [this]
-            {
-                catchUpWithFile();
-                if (!file.prepareForAppend())
-                    return false;
-                return replaceWithCompactedFile(makeLineHoldingEveryDocument());
-            });
+        if (changes.empty())
+            return true;
+
+        auto commit = PreparedBatchCommit {};
+        commit.durability = durability;
+        if (!serializeChangesBatch(changes, commit))
+        {
+            std::fprintf(stderr,
+                         "emberstore: a document record exceeded the 16 MiB "
+                         "record limit for %s\n",
+                         store.filePath().str().c_str());
+            return false;
+        }
+        return store.applyPreparedBatch(commit, collectionLock);
+    }
+
+    bool refreshFromDisk() override { return store.catchUpWithFile(); }
+    bool flush() override { return store.flush(); }
+
+    bool compact(std::unique_lock<std::recursive_mutex>& collectionLock) override
+    {
+        return store.compact(collectionLock);
     }
 
     std::optional<LogActivity> getLogActivity() const override
     {
-        return file.getActivity();
+        return store.getLogActivity();
     }
 
-    const eacp::FilePath& filePath() const override { return file.filePath(); }
+    std::optional<eacp::FilePath> indexFilePath() const override
+    {
+        return store.indexFilePath();
+    }
+
+    const eacp::FilePath& filePath() const override { return store.filePath(); }
 
 private:
-    using Operations = std::vector<LogOperation<T>>;
-
-    bool catchUpWithFile()
+    struct FieldLookupInput
     {
-        auto unapplied = file.readUnappliedLines();
-        if (!unapplied)
+        std::size_t fieldIndex = 0;
+        std::string_view fieldValue;
+    };
+
+    static std::vector<IndexedField<T>>
+        validateAndAdoptFields(std::vector<IndexedField<T>> fields)
+    {
+        validateIndexedFields(fields);
+        return fields;
+    }
+
+    IndexedLogSchema buildSchema() const
+    {
+        auto schema = IndexedLogSchema {};
+        schema.schemaHash = computeSchemaHashForFields(indexedFields);
+        schema.secondaryFieldCount =
+            static_cast<std::uint16_t>(indexedFields.size());
+        schema.validateRecordJson = [](std::string_view jsonText)
+        { return parseTypedRecordJson<T>(jsonText).has_value(); };
+        if (!indexedFields.empty())
+        {
+            schema.extractSecondaryHashes =
+                [this](std::string_view jsonText, const SecondaryEmitCallback& emit)
+            { return extractSecondaryHashesFromJson({jsonText}, emit); };
+        }
+        return schema;
+    }
+
+    bool extractSecondaryHashesFromJson(const ByteText& jsonText,
+                                        const SecondaryEmitCallback& emit) const
+    {
+        const auto parsed = parseTypedRecordJson<T>(jsonText.text);
+        if (!parsed)
             return false;
-
-        if (unapplied->isFullRead)
+        for (auto idx = std::size_t {0}; idx < indexedFields.size(); ++idx)
         {
-            documents.clear();
-            nextCompactionCheckByteCount = minimumFileBytesBeforeCompaction;
+            const auto extracted = indexedFields[idx].extractValue(*parsed);
+            if (extracted)
+                emit(idx, computeHash64({*extracted}));
         }
-
-        auto hasAppliedLine = false;
-        auto remaining = std::string_view {unapplied->bytes};
-        for (auto lineLength = remaining.find('\n');
-             lineLength != std::string_view::npos;
-             lineLength = remaining.find('\n'))
-        {
-            const auto line = remaining.substr(0, lineLength);
-            remaining.remove_prefix(lineLength + 1);
-
-            const auto batch = parseBatchLine(line);
-            if (!batch)
-            {
-                // A bad last line is a write that never finished; the next
-                // writer cuts it off. Anything after it makes it corruption.
-                if (!remaining.empty())
-                {
-                    file.reportCorruptLine(
-                        "not a JSON array of set and remove operations");
-                }
-                break;
-            }
-
-            applyOperations(Miro::createFromJSON<Operations>(*batch));
-            file.markLineApplied(lineLength + 1);
-            hasAppliedLine = true;
-        }
-        return unapplied->isFullRead || hasAppliedLine;
-    }
-
-    void applyOperations(Operations operations)
-    {
-        for (auto& operation: operations)
-        {
-            if (operation.op == LogOperationKind::remove)
-            {
-                documents.erase(operation.id);
-                continue;
-            }
-            documents.insert_or_assign(std::move(operation.id),
-                                       std::move(*operation.value));
-        }
-    }
-
-    void applyToDocuments(const Changes& changes)
-    {
-        for (const auto& [id, change]: changes)
-        {
-            if (change)
-                documents.insert_or_assign(id, *change);
-            else
-                documents.erase(id);
-        }
-    }
-
-    static std::string makeBatchLine(const Changes& changes)
-    {
-        auto operations = Operations {};
-        operations.reserve(changes.size());
-        for (const auto& [id, change]: changes)
-        {
-            if (change)
-                operations.push_back({LogOperationKind::set, id, *change});
-            else
-                operations.push_back({LogOperationKind::remove, id, {}});
-        }
-        return Miro::toJSONString(operations) + '\n';
-    }
-
-    // Empty when there are no documents, so the compacted file is the header.
-    std::string makeLineHoldingEveryDocument() const
-    {
-        if (documents.empty())
-            return {};
-
-        auto operations = Operations {};
-        operations.reserve(documents.size());
-        for (const auto& [id, value]: documents)
-            operations.push_back({LogOperationKind::set, id, value});
-        return Miro::toJSONString(operations) + '\n';
-    }
-
-    // Measuring the live bytes means serializing every document, so it is
-    // done only once the file has grown past what the last measure allowed.
-    bool compactIfDeadWeightPassedThreshold()
-    {
-        if (file.getAppliedByteCount() < nextCompactionCheckByteCount)
-            return false;
-
-        auto line = makeLineHoldingEveryDocument();
-        const auto largestFileForLiveBytes =
-            std::uint64_t {line.size()} * compactionFileToLiveByteRatio;
-        if (file.getAppliedByteCount() <= largestFileForLiveBytes)
-        {
-            nextCompactionCheckByteCount =
-                std::max(minimumFileBytesBeforeCompaction, largestFileForLiveBytes);
-            return false;
-        }
-        return replaceWithCompactedFile(line);
-    }
-
-    bool replaceWithCompactedFile(const std::string& line)
-    {
-        if (!file.replaceWithCompactedFile(line))
-            return false;
-        nextCompactionCheckByteCount =
-            std::max(minimumFileBytesBeforeCompaction,
-                     file.getAppliedByteCount() * compactionFileToLiveByteRatio);
         return true;
     }
 
-    LogFile file;
-    Map documents;
-    std::uint64_t nextCompactionCheckByteCount = minimumFileBytesBeforeCompaction;
+    std::optional<T> decodeOrReportCorrupt(const ByteText& jsonText)
+    {
+        auto decoded = parseTypedRecordJson<T>(jsonText.text);
+        if (!decoded)
+            store.reportCorruptRead({"record JSON failed validation on read"});
+        return decoded;
+    }
+
+    template <typename Emit>
+    void visitMatchingFieldEntries(const FieldLookupInput& lookup, Emit&& emit)
+    {
+        const auto& extractor = indexedFields[lookup.fieldIndex].extractValue;
+        const auto query = SecondarySearchQuery {lookup.fieldIndex,
+                                                 computeHash64({lookup.fieldValue})};
+        store.visitSecondaryCandidates(
+            query,
+            [&](const RecordCallbackView& record)
+            {
+                auto decoded = decodeOrReportCorrupt({record.json});
+                if (!decoded)
+                    return false;
+                const auto extracted = extractor(*decoded);
+                if (extracted && *extracted == lookup.fieldValue)
+                    emit(std::string {record.id}, std::move(*decoded));
+                return true;
+            });
+    }
+
+    bool appendPreparedSetRecord(const ByteText& id,
+                                 const T& value,
+                                 PreparedBatchCommit& outCommit,
+                                 PreparedRecordEntry& outEntry) const
+    {
+        const auto compactJson = Miro::toJSONString(value);
+        if (!appendSetRecord(outCommit.payload, {id.text, compactJson}))
+            return false;
+        for (auto idx = std::size_t {0}; idx < indexedFields.size(); ++idx)
+        {
+            const auto extracted = indexedFields[idx].extractValue(value);
+            if (extracted)
+                outEntry.secondaryHashes.emplace_back(idx,
+                                                      computeHash64({*extracted}));
+        }
+        return true;
+    }
+
+    bool serializeChangesBatch(const Changes& changes,
+                               PreparedBatchCommit& outCommit) const
+    {
+        outCommit.records.reserve(changes.size());
+        for (const auto& [id, change]: changes)
+        {
+            auto entry = PreparedRecordEntry {};
+            entry.id = id;
+            entry.isSet = change.has_value();
+            entry.offsetInPayload = outCommit.payload.size();
+
+            const auto ok =
+                change ? appendPreparedSetRecord({id}, *change, outCommit, entry)
+                       : appendRemoveRecord(outCommit.payload, {id});
+            if (!ok)
+                return false;
+
+            entry.byteLength = static_cast<std::uint32_t>(outCommit.payload.size()
+                                                          - entry.offsetInPayload);
+            outCommit.records.push_back(std::move(entry));
+        }
+        return true;
+    }
+
+    std::vector<IndexedField<T>> indexedFields;
+    IndexedLogStore store;
 };
 } // namespace emberstore::detail

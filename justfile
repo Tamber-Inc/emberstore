@@ -47,6 +47,21 @@ format:
 bench-log *data_dir:
     scripts/log-bench.sh {{data_dir}}
 
+[doc('Build and run the 5M-item audio search catalogue benchmark; optional args: [data_dir] [sizes...]')]
+[unix]
+bench-catalogue *args:
+    scripts/catalogue-bench.sh {{args}}
+
+[doc('Build and run the 5M-item audio search catalogue benchmark; optional args: [data_dir] [sizes...]')]
+[windows]
+bench-catalogue *args:
+    bash scripts/catalogue-bench.sh {{args}}
+
+[doc('Build and run the test suite under ThreadSanitizer')]
+[unix]
+tsan *build_dir:
+    scripts/tsan-test.sh {{build_dir}}
+
 [doc('Build and run the dog adoption demo of the append-only log; leaves dogs.log in build/dog-adoption-data by default; a second argument sets how many events the busy year has')]
 [unix]
 demo-dogs *data_dir_and_event_count:

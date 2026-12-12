@@ -15,6 +15,6 @@ if (sqlite3_ADDED AND NOT TARGET sqlite3)
     target_link_libraries(sqlite3 PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
 endif ()
 
-add_executable(LogBench Main.cpp)
+add_executable(LogBench Main.cpp SqliteBench.cpp)
 target_link_libraries(LogBench PRIVATE emberstore sqlite3)
 target_compile_options(LogBench PRIVATE ${EMBERSTORE_WARNINGS})

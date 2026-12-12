@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <filesystem>
 #include <utility>
@@ -29,14 +30,20 @@ int openDescriptor(const eacp::FilePath& path, int flags)
     }
 }
 
-bool syncPathToDisk(const eacp::FilePath& path)
+DiskSyncStatus syncPathToDiskWithStatus(const eacp::FilePath& path)
 {
     const auto descriptor = openDescriptor(path, O_RDONLY | O_CLOEXEC);
     if (descriptor < 0)
-        return false;
+    {
+        if (errno == ENOENT)
+            return DiskSyncStatus::FileNotFound;
+        return DiskSyncStatus::Failed;
+    }
     const auto isSynced = syncDescriptorToDisk(descriptor);
     ::close(descriptor);
-    return isSynced;
+    if (isSynced)
+        return DiskSyncStatus::Synced;
+    return DiskSyncStatus::Failed;
 }
 } // namespace
 
@@ -67,22 +74,40 @@ std::uint64_t LogFileReader::getSize() const
     return static_cast<std::uint64_t>(status.st_size);
 }
 
-std::string LogFileReader::readBytes(std::uint64_t offset,
-                                     std::uint64_t byteCount) const
+std::uint64_t LogFileReader::getFileIdentity() const
 {
-    auto bytes = std::string(byteCount, '\0');
-    auto filled = std::uint64_t {0};
-    while (isOpen() && filled < byteCount)
+    struct stat status {};
+    if (!isOpen() || ::fstat(native->descriptor, &status) != 0)
+        return 0;
+    return static_cast<std::uint64_t>(status.st_ino);
+}
+
+std::size_t LogFileReader::readInto(const ReadBufferRequest& request) const
+{
+    auto filled = std::size_t {0};
+    const auto total = request.destination.size();
+    while (isOpen() && filled < total)
     {
-        const auto position = static_cast<off_t>(offset + filled);
-        const auto received = ::pread(
-            native->descriptor, bytes.data() + filled, byteCount - filled, position);
+        const auto position = static_cast<off_t>(request.offset + filled);
+        const auto received = ::pread(native->descriptor,
+                                      request.destination.data() + filled,
+                                      total - filled,
+                                      position);
         if (received < 0 && errno == EINTR)
             continue;
         if (received <= 0)
             break;
-        filled += static_cast<std::uint64_t>(received);
+        filled += static_cast<std::size_t>(received);
     }
+    return filled;
+}
+
+std::string LogFileReader::readBytes(std::uint64_t offset,
+                                     std::uint64_t byteCount) const
+{
+    auto bytes = std::string(static_cast<std::size_t>(byteCount), '\0');
+    const auto writable = std::as_writable_bytes(std::span {bytes});
+    const auto filled = readInto({offset, writable});
     bytes.resize(filled);
     return bytes;
 }
@@ -131,10 +156,32 @@ std::error_code replaceFile(const eacp::FilePath& source,
     return error;
 }
 
-bool syncFileToDisk(const eacp::FilePath& path) { return syncPathToDisk(path); }
+DiskSyncStatus syncFileToDiskWithStatus(const eacp::FilePath& path)
+{
+    return syncPathToDiskWithStatus(path);
+}
+
+bool syncFileToDisk(const eacp::FilePath& path)
+{
+    return syncPathToDiskWithStatus(path) == DiskSyncStatus::Synced;
+}
 
 bool syncDirectoryToDisk(const eacp::FilePath& directory)
 {
-    return syncPathToDisk(directory);
+    return syncPathToDiskWithStatus(directory) == DiskSyncStatus::Synced;
+}
+
+std::uint64_t getFileIdentity(const eacp::FilePath& path)
+{
+    const auto target = eacp::toStdPath(path);
+    struct stat status {};
+    if (::stat(target.c_str(), &status) != 0)
+        return 0;
+    return static_cast<std::uint64_t>(status.st_ino);
+}
+
+std::uint64_t getCurrentProcessId()
+{
+    return static_cast<std::uint64_t>(::getpid());
 }
 } // namespace emberstore::detail

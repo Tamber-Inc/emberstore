@@ -3,12 +3,12 @@
 #include "AtomicFile.h"
 
 #include <Miro/Reflect.h>
-#include <eacp/Core/Threads/ThreadUtils.h>
 #include <eacp/Core/Utils/Time.h>
 #include <eacp/Network/IPC/Lock.h>
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -41,19 +41,18 @@ enum class WriteMode
 //
 // The parsed value is cached in memory, so repeat reads cost a stat rather than
 // a re-read and re-parse. The cache is validated against the file's last-write
-// time and size on every access, so a change from outside — another program,
-// your editor — is still picked up; our own writes refresh it directly.
-//
-// Message-thread only. It holds no locks — the single-thread rule is what makes
-// the cache safe — and every method asserts it. A missing or corrupt file loads
-// as a default-constructed T (logged, never thrown).
+// time, size, and OS file identity on every access, so external replacements are
+// picked up; our own writes refresh it directly. Thread-safe across concurrent
+// readers and writers. A missing or corrupt file loads as a default-constructed
+// T (logged, never thrown).
 template <typename T>
 class Document
 {
 public:
     explicit Document(eacp::FilePath pathToUse,
                       Durability durabilityToUse = Durability::Durable)
-        : path(std::move(pathToUse))
+        : stateMutex(std::make_unique<std::recursive_mutex>())
+        , path(std::move(pathToUse))
         , durability(durabilityToUse)
     {
     }
@@ -61,7 +60,7 @@ public:
     // A snapshot copy of the current value. `get` is the Firebase-style alias.
     T read()
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         return visibleValue();
     }
 
@@ -73,7 +72,7 @@ public:
     // hold it. Lets callers scan a large value without cloning it.
     const T& peek()
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         return visibleValue();
     }
 
@@ -83,7 +82,7 @@ public:
     // TransactionalDatabase the value is staged instead and this returns true.
     bool write(const T& value)
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         if (writeMode == detail::WriteMode::StageUntilCommit)
         {
             stagedChanges.emplace_back(std::in_place_type<T>, value);
@@ -96,16 +95,6 @@ public:
 
     // Reads, hands the value to `fn` to edit in place, then persists it. The
     // edit happens on the cached value, so it costs no extra copy.
-    //
-    // The lock spans the whole read-modify-write, not just the write: that is
-    // the window where a second process's change would otherwise be read,
-    // edited over, and published back — silently losing it. Loading inside the
-    // lock also means the stamp check picks up whatever that process wrote, so
-    // `fn` edits current data rather than a stale snapshot.
-    //
-    // In a TransactionalDatabase `fn` itself is staged: commit runs it again,
-    // under the lock, on whatever the file then holds, and every read before
-    // that runs it on a copy. Keep it to editing the value.
     template <typename Fn>
     bool mutate(Fn&& fn)
     {
@@ -117,7 +106,7 @@ public:
     template <typename Fn>
     bool mutate(Fn&& fn, Durability durabilityOfThisWrite)
     {
-        eacp::Threads::assertMainThread();
+        const auto guard = std::lock_guard {*stateMutex};
         if (writeMode == detail::WriteMode::StageUntilCommit)
         {
             stagedChanges.emplace_back(std::in_place_type<Edit>,
@@ -164,7 +153,7 @@ private:
         std::forward<Change>(change)(cache);
         if (!persist(*cache, durabilityOfThisWrite))
         {
-            cache.reset(); // disk is unchanged; don't trust what we have
+            cache.reset();
             return false;
         }
         stamp = detail::stampFile(path);
@@ -173,6 +162,7 @@ private:
 
     bool commitStagedChanges()
     {
+        const auto guard = std::lock_guard {*stateMutex};
         if (stagedChanges.empty())
             return true;
 
@@ -181,20 +171,31 @@ private:
                                             [this](std::optional<T>& current)
                                             { applyStagedChanges(current); });
         if (committed)
-            discardStagedChanges();
+            discardStagedChangesUnlocked();
         return committed;
     }
 
     void discardStagedChanges()
     {
+        const auto guard = std::lock_guard {*stateMutex};
+        discardStagedChangesUnlocked();
+    }
+
+    void discardStagedChangesUnlocked()
+    {
         stagedChanges.clear();
         stagedView.reset();
     }
 
-    bool hasStagedChanges() const { return !stagedChanges.empty(); }
+    bool hasStagedChanges() const
+    {
+        const auto guard = std::lock_guard {*stateMutex};
+        return !stagedChanges.empty();
+    }
 
     void stageWritesUntilCommit()
     {
+        const auto guard = std::lock_guard {*stateMutex};
         writeMode = detail::WriteMode::StageUntilCommit;
     }
 
@@ -267,20 +268,14 @@ private:
         return lock.get();
     }
 
-    // How long a write waits for another process before giving up. Bounded so a
-    // stalled sibling app can't hang the message thread; the write just fails.
+    // How long a write waits for another process before giving up.
     static constexpr auto lockTimeout = eacp::Time::MS {250};
 
+    mutable std::unique_ptr<std::recursive_mutex> stateMutex;
     eacp::FilePath path;
     Durability durability;
     std::optional<T> cache;
     detail::FileStamp stamp;
-
-    // One interprocess lock per document, named by the document's path — eacp
-    // keys it to a lock file of its own, so nothing lands beside the document
-    // for a publish-by-rename to orphan. Held via unique_ptr so a Document stays
-    // movable (an eacp::IPC::Lock is not) and constructing one still touches
-    // nothing on disk until the first write actually takes the lock.
     std::unique_ptr<eacp::IPC::Lock> lock;
 
     detail::WriteMode writeMode = detail::WriteMode::CommitEachChange;

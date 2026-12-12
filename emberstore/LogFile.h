@@ -2,8 +2,9 @@
 
 #include "AtomicFile.h"
 #include "LogFileIO.h"
+#include "LogFormat.h"
+#include "PeriodicSync.h"
 
-#include <Miro/Json.h>
 #include <eacp/Core/Utils/FilePath.h>
 #include <eacp/Core/Utils/Time.h>
 #include <eacp/Network/IPC/Lock.h>
@@ -11,8 +12,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -29,8 +28,7 @@ struct LogActivity
     // after each compaction or repaired corruption this instance notices.
     std::uint64_t fullReadCount = 0;
 
-    // Committed lines applied to the documents in memory, this instance's own
-    // appends included.
+    // Committed frames applied to this instance, including its own appends.
     std::uint64_t appliedLineCount = 0;
 
     // Completed syncs to disk: after writes, from flush(), and in compactions.
@@ -39,29 +37,79 @@ struct LogActivity
     // Starts at 1 when the log is created and goes up by one per compaction.
     std::int64_t generation = 0;
 
-    // True while a line that is not the last one fails to parse. Writes are
-    // refused until someone repairs the file.
+    // True while a frame before a torn tail fails verification or parsing.
+    // Writes and compactions are refused until the file is repaired.
     bool hasCorruptLine = false;
 };
 
 namespace detail
 {
-// Bytes of the log this instance has not applied yet: complete lines, then
-// possibly the torn start of a line still being written or never finished.
-struct UnappliedLines
+enum class CatchUpKind
 {
-    // The log was read from its first line, so the documents in memory must be
-    // cleared before these lines are applied.
-    bool isFullRead = false;
-    std::string bytes;
+    Unchanged,
+    Cleared,
+    Incremental,
+    FullReload,
+    Corrupt,
 };
 
-// The type-independent half of an append-only log collection: where this
-// instance is in the file, the inter-process lock, appends, compaction and
-// syncing. CollectionLog<T> adds the documents and their JSON.
-//
-// The file is JSON lines. The first is a header with the format name, its
-// version and the generation; every later line is one committed batch.
+struct CatchUpInspection
+{
+    CatchUpKind kind = CatchUpKind::Unchanged;
+    std::shared_ptr<const LogFileReader> reader;
+    FileStamp stamp;
+    std::uint64_t fileSize = 0;
+    std::uint64_t headerByteCount = 0;
+    std::uint64_t resumeOffset = 0;
+    std::int64_t generation = 0;
+    std::string_view corruptionReason;
+};
+
+struct AppliedFrameRecord
+{
+    std::uint64_t frameOffset = 0;
+    std::uint64_t frameByteCount = 0;
+    std::uint32_t frameCrc32 = 0;
+};
+
+struct RebuiltLogState
+{
+    std::uint64_t validEndOffset = 0;
+    std::uint64_t appliedFrameCount = 0;
+    std::uint64_t lastFrameOffset = 0;
+    std::uint32_t lastFrameCrc32 = 0;
+};
+
+struct AppendFrameResult
+{
+    bool succeeded = false;
+    bool isNewFile = false;
+    std::uint64_t frameOffset = 0;
+    std::uint64_t payloadOffset = 0;
+};
+
+struct CompactedCommitRequest
+{
+    eacp::FilePath tempLogPath;
+    eacp::FilePath tempIndexPath;
+    eacp::FilePath finalIndexPath;
+    std::int64_t nextGeneration = 1;
+    std::uint64_t snapshotOffset = 0;
+    std::uint64_t compactedLogBytes = 0;
+    std::uint64_t lastFrameOffset = 0;
+    std::uint32_t lastFrameCrc32 = 0;
+};
+
+struct CompactedCommitResult
+{
+    bool succeeded = false;
+    std::uint64_t finalLogBytes = 0;
+    std::uint64_t appendedTailBytes = 0;
+};
+
+// The type-independent half of an append-only log collection: open read handle,
+// cursor tracking, inter-process lock, framed appends, Phase-2 compaction swap,
+// and durability syncing.
 class LogFile
 {
 public:
@@ -72,85 +120,101 @@ public:
     LogFile& operator=(const LogFile&) = delete;
 
     const eacp::FilePath& filePath() const { return path; }
+    std::shared_ptr<const LogFileReader> getActiveReader() const
+    {
+        return activeReader;
+    }
 
-    // nullopt when the file has not changed since the last read, checked with
-    // one stat of its size and modification time.
-    std::optional<UnappliedLines> readUnappliedLines();
-    void markLineApplied(std::uint64_t byteCountWithNewline);
-    void reportCorruptLine(std::string_view reason);
+    CatchUpInspection inspectForCatchUp();
+    void markFrameApplied(const AppliedFrameRecord& record);
+    void adoptRebuiltState(const RebuiltLogState& state);
+    void reportCorruptFrame(const ByteText& reason);
+
     bool hasCorruptLine() const { return isCorrupt; }
+    std::uint64_t getAppliedByteCount() const { return appliedByteCount; }
+    std::int64_t getGeneration() const { return generation; }
+    std::int64_t getNextCompactionGeneration() const;
+    std::uint64_t getLastFrameOffset() const { return lastFrameOffset; }
+    std::uint32_t getLastFrameCrc32() const { return lastFrameCrc32; }
+    const FileStamp& getStampAtLastRead() const { return stampAtLastRead; }
 
-    // Runs action while holding the inter-process lock. Returns false without
-    // running it when another process keeps the lock past the timeout.
     template <typename Action>
     bool whileHoldingLock(Action&& action)
     {
+        return whileHoldingLockWithTimeout(lockTimeout,
+                                           std::forward<Action>(action));
+    }
+
+    template <typename Action>
+    bool whileHoldingLockWithTimeout(eacp::Time::MS timeout, Action&& action)
+    {
         if (!createLockIfNeeded())
             return false;
-        const auto held = eacp::IPC::ScopedLock {*lock, lockTimeout};
+        const auto held = eacp::IPC::ScopedLock {*lock, timeout};
         if (!held)
             return false;
         return std::forward<Action>(action)();
     }
 
-    // Under the lock: refuses a corrupt log, and cuts off a torn last line.
+    // Under the lock: refuses a corrupt log and truncates any torn tail.
     bool prepareForAppend();
 
-    // Under the lock: appends one line (ending in a newline) with a single
-    // write, starting the file with a header when it has none yet.
-    bool appendLine(std::string_view line);
+    // Under the lock: appends one complete frame (starting with a log header if
+    // the file does not exist yet).
+    AppendFrameResult appendFrame(const FramePayloadSlice& slice);
 
-    // Under the lock: replaces the log with a header of the next generation
-    // followed by documentsLine (empty, or one line ending in a newline). The
-    // new file is synced before it is renamed over the log, whatever the
-    // durability.
-    bool replaceWithCompactedFile(std::string_view documentsLine);
-
-    std::uint64_t getAppliedByteCount() const { return appliedByteCount; }
+    // Under the lock: copies frames appended after snapshotOffset onto
+    // tempLogPath, atomically swaps both index and log, and updates state.
+    CompactedCommitResult
+        commitCompactedFiles(const CompactedCommitRequest& request);
 
     // After the lock is released: syncs now, later or never, as asked.
-    void syncAfterWrite(Durability durability);
+    bool syncAfterWrite(Durability durability);
     bool flush();
 
     LogActivity getActivity() const;
 
 private:
-    class PeriodicSync;
-
     bool createLockIfNeeded();
     bool mustReadFromStart(bool isFirstRead,
-                           std::int64_t generationInFile,
+                           const LogHeader& headerInFile,
                            std::uint64_t fileSize) const;
-    void startFullRead(std::int64_t generationInFile, std::uint64_t headerByteCount);
-    std::optional<UnappliedLines> forgetEverythingRead(bool isFirstRead);
-    void reportCorruptLineNumber(std::uint64_t lineNumber, std::string_view reason);
-    bool syncNow();
+    void startFullRead(const HeaderLineResult& headerLine);
+    CatchUpInspection buildInspectionForHeader(bool isFirstRead,
+                                               const FileStamp& stamp,
+                                               std::uint64_t fileSize,
+                                               const HeaderLineResult& headerLine);
+    CatchUpInspection resetToEmptyState(bool isFirstRead);
+    void refreshActiveReader(const FileStamp& stamp);
+    void reopenActiveReader();
+    bool syncNow(bool ignoreMissingFile);
+    bool syncParentDirectoryIfNeeded();
 
-    // How long a write waits for another process before giving up, the same
-    // bound a whole-file Document uses.
-    static constexpr auto lockTimeout = eacp::Time::MS {250};
+    // Generous lock wait so concurrent writers wait cleanly through Phase-2
+    // compaction sync and rename without spurious failures.
+    static constexpr auto lockTimeout = eacp::Time::MS {5000};
 
     eacp::FilePath path;
     LogFileAppender appender;
     std::unique_ptr<eacp::IPC::Lock> lock;
+    std::shared_ptr<const LogFileReader> activeReader;
+    std::uint64_t activeReaderFileId = 0;
 
     FileStamp stampAtLastRead;
     bool hasReadOnce = false;
     std::uint64_t appliedByteCount = 0;
-    std::uint64_t appliedLineNumber = 0;
+    std::uint64_t lastFrameOffset = 0;
+    std::uint32_t lastFrameCrc32 = 0;
     std::int64_t generation = 0;
     std::int64_t highestGenerationSeen = 0;
     bool isCorrupt = false;
+    std::atomic<bool> needsParentDirectorySync {false};
 
     std::uint64_t fullReadCount = 0;
     std::uint64_t appliedLineCount = 0;
     std::atomic<std::uint64_t> syncCount {0};
 
-    std::unique_ptr<PeriodicSync> periodicSync;
+    std::unique_ptr<PeriodicSyncWorker> periodicSync;
 };
-
-// The JSON of one batch line, or nullopt when it does not parse or is not an
-// array of set and remove operations.
-std::optional<Miro::JSON> parseBatchLine(std::string_view line);
 } // namespace detail
 } // namespace emberstore

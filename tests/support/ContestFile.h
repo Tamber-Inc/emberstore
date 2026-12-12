@@ -1,11 +1,14 @@
 #pragma once
 
+#include <Miro/Reflect.h>
 #include <eacp/Core/Process/Process.h>
+#include <emberstore/IndexedField.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace emberstore::testing
 {
@@ -42,6 +45,9 @@ namespace emberstore::testing
 //                compact "shared" once, report "ready", then keep compacting
 //                until it holds <count> documents, and report how often;
 //                a compaction whose lock wait timed out is tried again
+//   indexed-log-compact-until <count>
+//                compact the indexed collection "indexed_shared" once, report
+//                "ready", then keep compacting until it holds <count> documents
 //   log-hold-read <generation>
 //                hold a read handle on "shared" for the whole run, report
 //                "ready", catch up until its generation reaches <generation>,
@@ -54,51 +60,57 @@ namespace emberstore::testing
 //
 // Wired up by linking TestContest instead of NanoTestMain; see ContestMain.cpp.
 
-// How many documents each log-write contender sets.
 inline constexpr auto logWriterSetCount = 200;
-
-// How many documents each paced log-write contender sets.
 inline constexpr auto pacedLogWriterSetCount = 50;
-
-// The append-only log collection the log-write and log-read contenders share.
 inline constexpr auto sharedLogCollectionName = "shared";
+inline constexpr auto indexedContestCollectionName = "indexed_shared";
 
-// Records argv[0] so children can be launched from this same executable.
+struct IndexedContestItem
+{
+    std::string filePath;
+    std::string encoderHash;
+    int revision = 0;
+
+    bool operator==(const IndexedContestItem&) const = default;
+
+    MIRO_REFLECT(filePath, encoderHash, revision)
+};
+
+struct IndexedCompactorTarget
+{
+    std::string root;
+    std::size_t documentCount = 0;
+};
+
+std::vector<IndexedField<IndexedContestItem>> makeIndexedContestFields();
+
 void rememberSelfExecutable(const char* argv0);
 
 // Runs the contender and returns its exit code when argv is a --contest-file
 // invocation; returns -1 otherwise, meaning "carry on and run the tests".
 int runIfContestInvocation(int argc, char** argv);
 
-// Launches a contender and blocks until it exits, returning what it printed
-// ("locked", "busy", "wrote").
 std::string runContender(const std::string& mode,
                          const std::string& path,
                          const std::string& arg = {});
 
-// Launches a contender that takes the lock and holds it, returning once the
-// child has *announced* it holds the lock — so a caller tests against a known
-// state rather than racing the child's startup. Null if it never got there.
 std::unique_ptr<eacp::Processes::Process> startLockHolder(const std::string& path,
                                                           int holdForMs);
 
-// Launches a contender without waiting for it; launched() says whether it started.
 std::unique_ptr<eacp::Processes::Process> launchContender(const std::string& mode,
                                                           const std::string& path,
                                                           const std::string& arg);
 
-// Launches a log-read contender and returns once it has read the log and said
-// "ready". Null if it never got there.
 std::unique_ptr<eacp::Processes::Process> startLogReader(const std::string& root,
                                                          std::size_t documentCount);
 
-// Launches a log-hold-read contender and returns once it holds the log open.
 std::unique_ptr<eacp::Processes::Process>
     startLogReaderHoldingItOpen(const std::string& root,
                                 std::int64_t finalGeneration);
 
-// Launches a log-compact-until contender and returns once it has compacted the
-// log the first time.
 std::unique_ptr<eacp::Processes::Process>
     startLogCompactor(const std::string& root, std::size_t documentCount);
+
+std::unique_ptr<eacp::Processes::Process>
+    startIndexedLogCompactor(const IndexedCompactorTarget& target);
 } // namespace emberstore::testing
