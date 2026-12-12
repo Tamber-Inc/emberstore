@@ -1,4 +1,5 @@
 #include "AtomicFile.h"
+#include "LogFileIO.h"
 
 #include <eacp/Core/Utils/StdPath.h>
 
@@ -8,64 +9,42 @@
 #include <iterator>
 #include <system_error>
 
-#if defined(_WIN32)
-    #ifndef WIN32_LEAN_AND_MEAN
-        #define WIN32_LEAN_AND_MEAN
-    #endif
-    #include <windows.h>
-#else
-    #include <fcntl.h>
-    #include <unistd.h>
-#endif
-
 namespace emberstore
 {
 namespace
 {
 namespace fs = std::filesystem;
 
-// Flush the file's bytes to the physical disk before we rename it into place,
-// so a power cut can't leave the rename pointing at unwritten data. Best
-// effort — a failure here still leaves the atomic rename intact.
-void syncFile(const fs::path& file)
+bool createDirectoryIfPresent(const eacp::FilePath& directory)
 {
-#if defined(_WIN32)
-    auto handle = ::CreateFileW(file.c_str(),
-                                GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr,
-                                OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL,
-                                nullptr);
-    if (handle != INVALID_HANDLE_VALUE)
-    {
-        ::FlushFileBuffers(handle);
-        ::CloseHandle(handle);
-    }
-#else
-    const auto fd = ::open(file.c_str(), O_RDONLY);
-    if (fd >= 0)
-    {
-        ::fsync(fd);
-        ::close(fd);
-    }
-#endif
+    if (directory.empty())
+        return true;
+
+    auto error = std::error_code {};
+    fs::create_directories(eacp::toStdPath(directory), error);
+    if (!error)
+        return true;
+
+    std::fprintf(stderr,
+                 "emberstore: cannot create %s: %s\n",
+                 directory.str().c_str(),
+                 error.message().c_str());
+    return false;
 }
 
-// Flush the directory entry so the rename itself survives a crash. POSIX only;
-// on Windows the rename is durable once the file's buffers are flushed.
-void syncDirectory(const fs::path& dir)
+bool writeTempSibling(const eacp::FilePath& tempPath, std::string_view bytes)
 {
-#if !defined(_WIN32)
-    const auto fd = ::open(dir.c_str(), O_RDONLY);
-    if (fd >= 0)
-    {
-        ::fsync(fd);
-        ::close(fd);
-    }
-#else
-    (void) dir;
-#endif
+    const auto temp = eacp::toStdPath(tempPath);
+    auto output = std::ofstream {temp, std::ios::binary | std::ios::trunc};
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.flush();
+    if (output)
+        return true;
+
+    std::fprintf(stderr, "emberstore: failed writing %s\n", tempPath.str().c_str());
+    auto ignored = std::error_code {};
+    fs::remove(temp, ignored);
+    return false;
 }
 } // namespace
 
@@ -85,60 +64,31 @@ bool writeFileAtomically(const eacp::FilePath& path,
                          std::string_view bytes,
                          Durability durability)
 {
-    const auto target = eacp::toStdPath(path);
-    const auto directory = target.parent_path();
+    const auto directory = path.parentDirectory();
+    if (!createDirectoryIfPresent(directory))
+        return false;
 
-    auto error = std::error_code {};
-    if (!directory.empty())
-    {
-        fs::create_directories(directory, error);
-        if (error)
-        {
-            std::fprintf(stderr,
-                         "emberstore: cannot create %s: %s\n",
-                         directory.string().c_str(),
-                         error.message().c_str());
-            return false;
-        }
-    }
+    const auto tempPath = eacp::FilePath {path.str() + ".tmp"};
+    if (!writeTempSibling(tempPath, bytes))
+        return false;
 
-    // Written beside the target and renamed over it, never straight into it:
-    // truncating the target first would empty it before the new bytes landed,
-    // and a crash there would lose the data. rename() is atomic — a reader sees
-    // the whole old file or the whole new one.
-    const auto temp = fs::path {target}.concat(".tmp");
+    if (durability != Durability::Atomic)
+        detail::syncFileToDisk(tempPath);
 
-    {
-        auto output = std::ofstream {temp, std::ios::binary | std::ios::trunc};
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output)
-        {
-            std::fprintf(
-                stderr, "emberstore: failed writing %s\n", temp.string().c_str());
-            auto ignored = std::error_code {};
-            fs::remove(temp, ignored);
-            return false;
-        }
-    } // closed before the rename — Windows will not rename an open file.
-
-    if (durability == Durability::Durable)
-        syncFile(temp);
-
-    fs::rename(temp, target, error);
+    const auto error = detail::replaceFile(tempPath, path);
     if (error)
     {
         std::fprintf(stderr,
                      "emberstore: cannot replace %s: %s\n",
-                     target.string().c_str(),
+                     path.str().c_str(),
                      error.message().c_str());
         auto ignored = std::error_code {};
-        fs::remove(temp, ignored);
+        fs::remove(eacp::toStdPath(tempPath), ignored);
         return false;
     }
 
-    if (durability == Durability::Durable && !directory.empty())
-        syncDirectory(directory);
+    if (durability != Durability::Atomic && !directory.empty())
+        detail::syncDirectoryToDisk(directory);
 
     return true;
 }
@@ -153,7 +103,7 @@ FileStamp stampFile(const eacp::FilePath& path)
     auto stamp = FileStamp {};
     const auto modified = fs::last_write_time(target, error);
     if (error)
-        return {}; // absent or unreadable
+        return {};
 
     stamp.size = fs::file_size(target, error);
     if (error)
@@ -161,6 +111,7 @@ FileStamp stampFile(const eacp::FilePath& path)
 
     stamp.modifiedTicks =
         static_cast<std::int64_t>(modified.time_since_epoch().count());
+    stamp.fileId = getFileIdentity(path);
     stamp.exists = true;
     return stamp;
 }
