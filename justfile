@@ -35,7 +35,19 @@ tidy *cmake_args: (build cmake_args)
 lint:
     git ls-files '*.h' '*.cpp' '*.mm' | xargs clang-format --dry-run --Werror
 
+alias fmt := format
+
 [doc('clang-format all sources in place')]
 [unix]
 format:
     git ls-files '*.h' '*.cpp' '*.mm' | xargs clang-format -i
+
+[doc('Build and run the log storage benchmark; the data directory defaults to build/log-bench-data')]
+[unix]
+bench-log *data_dir:
+    scripts/log-bench.sh {{data_dir}}
+
+[doc('Build and run the dog adoption demo of the append-only log; leaves dogs.log in build/dog-adoption-data by default; a second argument sets how many events the busy year has')]
+[unix]
+demo-dogs *data_dir_and_event_count:
+    scripts/dog-adoption-demo.sh {{data_dir_and_event_count}}

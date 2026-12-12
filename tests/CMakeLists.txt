@@ -23,7 +23,7 @@ target_link_libraries(TestContest PUBLIC
 add_executable(EmberstoreTests
         LocalDatabaseTests.cpp DatabaseTests.cpp DatabaseContentionTests.cpp
         CollectionPerfTests.cpp LiveDocumentTests.cpp AppDatabaseTests.cpp
-        TransactionalDatabaseTests.cpp)
+        TransactionalDatabaseTests.cpp CollectionLogTests.cpp)
 target_link_libraries(EmberstoreTests PRIVATE
         NanoTest TestContest emberstore)
 nano_discover_tests(EmberstoreTests)

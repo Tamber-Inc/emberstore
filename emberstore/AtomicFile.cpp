@@ -122,7 +122,7 @@ bool writeFileAtomically(const eacp::FilePath& path,
         }
     } // closed before the rename — Windows will not rename an open file.
 
-    if (durability == Durability::Durable)
+    if (durability != Durability::Atomic)
         syncFile(temp);
 
     fs::rename(temp, target, error);
@@ -137,7 +137,7 @@ bool writeFileAtomically(const eacp::FilePath& path,
         return false;
     }
 
-    if (durability == Durability::Durable && !directory.empty())
+    if (durability != Durability::Atomic && !directory.empty())
         syncDirectory(directory);
 
     return true;

@@ -22,37 +22,57 @@ namespace emberstore
 // message-thread only. Every write through them commits at once, like SQLite's
 // autocommit; TransactionalDatabase hands out the same stores with their writes
 // staged until commit().
+//
+// Collections are whole JSON files unless the database is opened with
+// Storage::AppendOnlyLog, which keeps each one as <root>/<name>.log instead:
+//
+//   auto db = Database {configDir, Durability::Atomic, Storage::AppendOnlyLog};
+//   auto users = db.collection<Profile>("users");      // <root>/users.log
 class Database
 {
 public:
     explicit Database(eacp::FilePath rootToUse,
-                      Durability durabilityToUse = Durability::Durable)
+                      Durability durabilityToUse = Durability::Durable,
+                      Storage collectionStorageToUse = Storage::WholeFile)
         : root(std::move(rootToUse))
         , durability(durabilityToUse)
+        , collectionStorage(collectionStorageToUse)
     {
     }
 
     template <typename T>
     Document<T> document(std::string_view name) const
     {
-        return Document<T> {fileFor(name), durability};
+        return Document<T> {fileFor(name, wholeFileExtension), durability};
     }
 
     template <typename T>
     Collection<T> collection(std::string_view name) const
     {
-        return Collection<T> {fileFor(name), durability};
+        return Collection<T> {
+            fileForCollection(name), durability, collectionStorage};
     }
 
     const eacp::FilePath& directory() const { return root; }
 
 private:
-    eacp::FilePath fileFor(std::string_view name) const
+    static constexpr auto wholeFileExtension = std::string_view {".json"};
+    static constexpr auto logExtension = std::string_view {".log"};
+
+    eacp::FilePath fileForCollection(std::string_view name) const
     {
-        return root / (std::string {name} + ".json");
+        if (collectionStorage == Storage::AppendOnlyLog)
+            return fileFor(name, logExtension);
+        return fileFor(name, wholeFileExtension);
+    }
+
+    eacp::FilePath fileFor(std::string_view name, std::string_view extension) const
+    {
+        return root / (std::string {name} + std::string {extension});
     }
 
     eacp::FilePath root;
     Durability durability;
+    Storage collectionStorage;
 };
 } // namespace emberstore

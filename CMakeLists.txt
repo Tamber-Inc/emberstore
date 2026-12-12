@@ -7,6 +7,10 @@ if (APPLE)
 endif ()
 
 option(EMBERSTORE_ASAN "Build with AddressSanitizer" OFF)
+option(EMBERSTORE_BUILD_BENCHMARKS
+        "Build Apps/LogBench, which downloads SQLite to compare against" OFF)
+option(EMBERSTORE_BUILD_EXAMPLES
+        "Build Apps/DogAdoption, a demo of the append-only log" OFF)
 
 if (EMBERSTORE_ASAN)
     if (MSVC)
@@ -44,24 +48,32 @@ if (NOT TARGET Miro)
 endif ()
 
 add_library(emberstore STATIC
-        emberstore/AtomicFile.cpp)
+        emberstore/AtomicFile.cpp
+        emberstore/LogFile.cpp)
 
 # The file-watching backend is per-platform — FSEvents, ReadDirectoryChangesW,
 # inotify — and a platform without one fails the build rather than silently
-# doing nothing. (Inter-process locking now comes from eacp, which carries its
+# doing nothing. So is the append-only log's file IO, because a real sync to
+# disk differs: F_FULLFSYNC on macOS, fdatasync on Linux, FlushFileBuffers on
+# Windows. (Inter-process locking now comes from eacp, which carries its
 # own per-platform backend.)
 if (APPLE)
     target_sources(emberstore PRIVATE
-            emberstore/FileWatcher-macOS.mm)
+            emberstore/FileWatcher-macOS.mm
+            emberstore/LogFileIO-Posix.cpp
+            emberstore/DiskSync-macOS.cpp)
     target_link_libraries(emberstore PUBLIC
             "-framework CoreServices" "-framework Foundation")
 elseif (WIN32)
     target_sources(emberstore PRIVATE
-            emberstore/FileWatcher-Windows.cpp)
+            emberstore/FileWatcher-Windows.cpp
+            emberstore/LogFileIO-Windows.cpp)
 elseif (LINUX)
     # inotify is in glibc; no extra library to link.
     target_sources(emberstore PRIVATE
-            emberstore/FileWatcher-Linux.cpp)
+            emberstore/FileWatcher-Linux.cpp
+            emberstore/LogFileIO-Posix.cpp
+            emberstore/DiskSync-Linux.cpp)
 else ()
     message(FATAL_ERROR "emberstore: no filesystem backend for this platform")
 endif ()
@@ -76,4 +88,8 @@ target_link_libraries(emberstore PUBLIC eacp-core eacp-network Miro)
 if (PROJECT_IS_TOP_LEVEL)
     enable_testing()
     add_subdirectory(tests)
+endif ()
+
+if (EMBERSTORE_BUILD_BENCHMARKS OR EMBERSTORE_BUILD_EXAMPLES)
+    add_subdirectory(Apps)
 endif ()

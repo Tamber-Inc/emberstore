@@ -90,6 +90,7 @@ public:
             return true;
         }
         return commitChange(StartingValue::Replaced,
+                            durability,
                             [&](std::optional<T>& current) { current = value; });
     }
 
@@ -108,6 +109,14 @@ public:
     template <typename Fn>
     bool mutate(Fn&& fn)
     {
+        return mutate(std::forward<Fn>(fn), durability);
+    }
+
+    // mutate, synced as durabilityOfThisWrite asks instead of the durability
+    // the Document was opened with. A staged edit commits with the default.
+    template <typename Fn>
+    bool mutate(Fn&& fn, Durability durabilityOfThisWrite)
+    {
         eacp::Threads::assertMainThread();
         if (writeMode == detail::WriteMode::StageUntilCommit)
         {
@@ -116,6 +125,7 @@ public:
             return true;
         }
         return commitChange(StartingValue::Stored,
+                            durabilityOfThisWrite,
                             [&](std::optional<T>& current)
                             { std::forward<Fn>(fn)(*current); });
     }
@@ -138,7 +148,9 @@ private:
     // The one write path. Takes the lock, loads the file when the change starts
     // from it, applies the change to the cache and writes it once.
     template <typename Change>
-    bool commitChange(StartingValue startingValue, Change&& change)
+    bool commitChange(StartingValue startingValue,
+                      Durability durabilityOfThisWrite,
+                      Change&& change)
     {
         auto* const guard = lockHandle();
         if (guard == nullptr)
@@ -150,7 +162,7 @@ private:
         if (startingValue == StartingValue::Stored)
             loaded();
         std::forward<Change>(change)(cache);
-        if (!persist(*cache))
+        if (!persist(*cache, durabilityOfThisWrite))
         {
             cache.reset(); // disk is unchanged; don't trust what we have
             return false;
@@ -165,6 +177,7 @@ private:
             return true;
 
         const auto committed = commitChange(startingValueOfStagedChanges(),
+                                            durability,
                                             [this](std::optional<T>& current)
                                             { applyStagedChanges(current); });
         if (committed)
@@ -229,10 +242,10 @@ private:
         return *cache;
     }
 
-    bool persist(const T& value)
+    bool persist(const T& value, Durability durabilityOfThisWrite)
     {
         return writeFileAtomically(
-            path, Miro::toJSONString(value, 2) + "\n", durability);
+            path, Miro::toJSONString(value, 2) + "\n", durabilityOfThisWrite);
     }
 
     // The interprocess lock, created on first use. Null only if eacp cannot back

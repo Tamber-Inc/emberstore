@@ -52,7 +52,9 @@ public:
 // writes are staged; reads through them see the staged changes over the file.
 // Each commit takes every changed file's inter-process lock, re-reads it,
 // replays the staged changes and writes it once, so another process's changes
-// to other keys survive. Changes still staged when it is destroyed are dropped.
+// to other keys survive. A collection kept as an append-only log gets all of
+// its staged changes as one line, applied whole or not at all. Changes still
+// staged when it is destroyed are dropped.
 //
 //   auto db = TransactionalDatabase {configDir};
 //   auto& users = db.collection<Profile>("users");
@@ -65,9 +67,11 @@ public:
 class TransactionalDatabase
 {
 public:
-    explicit TransactionalDatabase(eacp::FilePath rootToUse,
-                                   Durability durabilityToUse = Durability::Durable)
-        : database(std::move(rootToUse), durabilityToUse)
+    explicit TransactionalDatabase(
+        eacp::FilePath rootToUse,
+        Durability durabilityToUse = Durability::Durable,
+        Storage collectionStorageToUse = Storage::WholeFile)
+        : database(std::move(rootToUse), durabilityToUse, collectionStorageToUse)
     {
     }
 

@@ -2,6 +2,8 @@
 
 #include <eacp/Core/Process/Process.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -20,6 +22,30 @@ namespace emberstore::testing
 //   write <text> overwrite the file ignoring the lock, as an editor would
 //   commit <key> open a TransactionalDatabase rooted at <path>, stage <key> = 1
 //                in its "counts" collection, commit, report "committed"
+//   log-write <name>
+//                set logWriterSetCount ids "<name>-<i>" = i, one append each,
+//                in the append-only log collection "shared" under <path>
+//   log-read <count>
+//                open "shared" under <path>, report "ready", catch up until it
+//                holds <count> documents, then report what the log did
+//   log-write-paced <name>
+//                set pacedLogWriterSetCount ids like log-write, pausing after
+//                each append so the appends spread over many compactions by
+//                another process, and trying again a write whose lock wait
+//                timed out
+//   log-write-paced-periodic-sync <name>
+//                log-write-paced with DurableWithinInterval, so a background
+//                thread syncs the log while other processes compact it
+//   log-compact <count>
+//                compact "shared" under <path> <count> times, report "compacted"
+//   log-compact-until <count>
+//                compact "shared" once, report "ready", then keep compacting
+//                until it holds <count> documents, and report how often;
+//                a compaction whose lock wait timed out is tried again
+//   log-hold-read <generation>
+//                hold a read handle on "shared" for the whole run, report
+//                "ready", catch up until its generation reaches <generation>,
+//                then report the documents and generation
 //
 // Needed because a second lock inside one process only proves the lock binds to
 // the descriptor. It says nothing about whether the lock actually crosses a
@@ -27,6 +53,15 @@ namespace emberstore::testing
 // dies — which is the property the design leans on.
 //
 // Wired up by linking TestContest instead of NanoTestMain; see ContestMain.cpp.
+
+// How many documents each log-write contender sets.
+inline constexpr auto logWriterSetCount = 200;
+
+// How many documents each paced log-write contender sets.
+inline constexpr auto pacedLogWriterSetCount = 50;
+
+// The append-only log collection the log-write and log-read contenders share.
+inline constexpr auto sharedLogCollectionName = "shared";
 
 // Records argv[0] so children can be launched from this same executable.
 void rememberSelfExecutable(const char* argv0);
@@ -46,4 +81,24 @@ std::string runContender(const std::string& mode,
 // state rather than racing the child's startup. Null if it never got there.
 std::unique_ptr<eacp::Processes::Process> startLockHolder(const std::string& path,
                                                           int holdForMs);
+
+// Launches a contender without waiting for it; launched() says whether it started.
+std::unique_ptr<eacp::Processes::Process> launchContender(const std::string& mode,
+                                                          const std::string& path,
+                                                          const std::string& arg);
+
+// Launches a log-read contender and returns once it has read the log and said
+// "ready". Null if it never got there.
+std::unique_ptr<eacp::Processes::Process> startLogReader(const std::string& root,
+                                                         std::size_t documentCount);
+
+// Launches a log-hold-read contender and returns once it holds the log open.
+std::unique_ptr<eacp::Processes::Process>
+    startLogReaderHoldingItOpen(const std::string& root,
+                                std::int64_t finalGeneration);
+
+// Launches a log-compact-until contender and returns once it has compacted the
+// log the first time.
+std::unique_ptr<eacp::Processes::Process>
+    startLogCompactor(const std::string& root, std::size_t documentCount);
 } // namespace emberstore::testing
